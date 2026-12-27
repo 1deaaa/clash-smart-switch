@@ -1,10 +1,10 @@
-# Clash Verge Rev 节点守护技术文档
+# Clash OnCall · 节点守护技术文档
 
 本文档记录本项目使用的 Clash Verge Rev / Mihomo 控制方式、节点切换 API、配置参数和 Linux 部署注意事项。资料核对日期：2026-07-12。
 
 ## 1. 版本与控制方式
 
-- 当前 Clash Verge Rev 最新发布线：`2.5.1`。
+- 资料核对时的 Clash Verge Rev 版本：`2.5.1`。
 - 本机实测内置 Mihomo：`v1.19.25`。
 - 节点读取、连通性探测和切换实际由 Mihomo REST API 完成。
 - Clash Verge Rev 新版本默认使用本地 IPC 与 Mihomo 通信，外部 TCP 控制器默认可关闭。
@@ -14,9 +14,9 @@
 
 本项目的连接优先级：
 
-1. Windows 使用命名管道 `\\.\pipe\verge-mihomo`。
+1. Windows 通常在有 HTTP 控制地址时使用该地址，否则使用命名管道，默认路径为 `\\.\pipe\verge-mihomo`。
 2. Linux 使用配置中的 Unix Socket，或自动查找 Clash Verge Service 当前用户 Socket（也兼容 `/tmp/verge/verge-mihomo.sock`）。
-3. 配置了 `controller_url` 时，Socket 暂时不可用会回退到本机 HTTP 控制器；每次失败请求都会重新发现 Socket。
+3. Linux 同时有 Socket 和 HTTP 地址时优先使用 Socket，连接失败时可回退到 HTTP。传输错误会触发重新发现和一次重试。
 
 > 注意：Mihomo REST API 是官方接口；Clash Verge Rev 的内部 IPC 路径是当前版本实现细节，官方讨论明确表示不会将内部 IPC 作为面向用户的稳定接口文档。若未来版本改变 IPC 路径，可开启仅监听 `127.0.0.1` 的外部控制器，并填写 `controller_url`。
 
@@ -126,9 +126,11 @@ curl -X PUT \
 
 Mihomo 的 `/proxies/{节点}/delay` 接受 `url`、`timeout` 和可选的 `expected` 状态码范围，成功响应只提供延迟值，不返回网页正文或最终 URL。本项目将 AI Studio 根地址规范为 `https://aistudio.google.com/welcome` 并传入 `expected=200-299`；这个状态码检查本身无法识别以 `2xx` 返回的地区提示页，因此不能单独作为 AI Studio 的最终判定。
 
-严格判定开启时，后台先通过 Mihomo `mixed-port` 对当前实际路由请求 AI Studio 页面，跟随公开跳转，并检查最终地址和地区错误提示。即使页面返回 `200`，程序还会自动发现本机最新 Playwright 登录态，从中读取 Cookie，按当前时间生成 `SAPISIDHASH`，并从 AI Studio 页面正文自动提取 API key，直接调用 `MakerSuiteService/ListModels`；明确的地区/账号限制 `403` 才会归因于当前节点。API key 服务被禁用等全局凭据错误会继续尝试其它 key 或回退页面，不会把所有节点标为地区失败。这些凭据只在内存中的本次请求使用，不要求用户复制，也不写入项目配置或日志。轻量 RPC 无法判断时，程序才复制必要的登录态到临时配置，用一个全局共享、串行的持久无界面浏览器执行 `/prompts/new_chat` 的 JavaScript 页面复核，不会为每个并行节点启动浏览器。这样可以识别普通 HTTP 请求看不到的登录后地区拒绝，并且浏览器流量同样经过当前 `mixed-port`。浏览器登录态文件原地更新后会自动重启复核进程加载新凭据；若浏览器或登录态不可用，服务会暂停节点轮换并记录全局复核错误，避免把所有节点误判为故障。
+当测试网址包含 AI Studio 且严格判定开启时，程序通过本机 Mihomo 的 `mixed-port` 复核。它会尝试读取 `CLASH_SWITCH_STORAGE_STATE` 指定的 Playwright 登录态，未指定时会在约定的 AIStudioToAPI 目录中查找。若能获得登录态和页面 API key，程序会请求 `MakerSuiteService/ListModels`，检测地区或账号限制。已有可用 key 时会优先尝试该请求。
 
-AI Studio 页面域名和登录 RPC 域名可能命中不同规则。程序会读取 Mihomo `/rules`，优先选择 `alkalimakersuite-pa.clients6.google.com` 实际命中的 Selector；这确保切换的是模型列表请求真正使用的节点，而不是只改变页面外壳使用的策略组。
+登录接口无法判断时，程序可能调用 Playwright，或将本机浏览器的 Cookie、Local Storage 等数据复制到临时目录，启动无界面浏览器复核。检测到登录失效或无法使用浏览器时，可能返回全局复核错误。若不希望程序使用浏览器数据，请从测试网址中移除 AI Studio。
+
+AI Studio 页面域名和登录 RPC 域名可能命中不同规则。程序读取 Mihomo `/rules`，优先推断 `alkalimakersuite-pa.clients6.google.com` 使用的 Selector，再尝试页面域名。这里只处理部分域名规则与兜底规则。使用规则集、进程分流或多层策略组时，请在连接列表核实实际路径，推断结果可能覆盖手选组。
 
 切换候选后也会复核一次；若页面校验失败，该节点会标记为失败并继续尝试其它缓存候选。普通网址仍由指定节点的 `/delay` 请求按 `expected=200-399` 判定；关闭严格判定后不传 `expected`，也不执行网页复核。候选节点的状态码探测仍可并行进行；浏览器正文复核只对正在使用的节点和实际切入的候选执行。
 
@@ -168,12 +170,12 @@ GET /providers/proxies/{提供者名称}
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `test_urls` | 字符串数组 | AI Studio、Docker Hub | 实际连通性测试网址；全部网址通过才算节点可用 |
+| `test_urls` | 字符串数组 | AI Studio、Docker Hub、GitHub | 实际连通性测试网址；全部网址通过才算节点可用 |
 | `interval_seconds` | 整数 | `60` | 相邻两轮全量检测的目标起始间隔，最小 5 秒 |
 | `timeout_ms` | 整数 | `5000` | 每个节点对每个网址的单次探测超时毫秒数；同一轮不重试 |
 | `failure_threshold` | 整数 | `1` | 当前节点连续失败多少轮后执行切换；默认首次失败即切换 |
 | `advanced_web_probe` | 布尔值 | `true` | 是否启用 HTTP 状态严格判定与 AI Studio 网页地区复核 |
-| `allowed_redirect_hosts` | 字符串数组 | AI Studio、Google Accounts | AI Studio 页面复核允许的最终域名 |
+| `allowed_redirect_hosts` | 字符串数组 | AI Studio、Google Accounts、GitHub | AI Studio 页面复核允许的最终域名 |
 | `blocked_url_keywords` | 字符串数组 | `available-regions` | AI Studio 页面复核拒绝的最终地址关键词 |
 | `group` | 字符串 | 空 | 要切换的 `Selector` 策略组名称 |
 | `candidates` | 字符串数组 | 空 | 优先在这些节点中自动选择；订阅更新后若有已保存节点缺失，则自动使用当前 Selector 的全部真实节点；空数组或策略组没有选中节点时同样在全部真实节点中探测轮换 |
@@ -183,14 +185,14 @@ GET /providers/proxies/{提供者名称}
 
 `interval_seconds=60` 与 `failure_threshold=1` 表示每轮开始时并行检测全部节点，当前节点首次失败且已有新鲜成功缓存时会立即触发候选切换；订阅刚更新、没有缓存时才等待候选结果形成。检测耗时包含在 60 秒周期内；若一轮耗时超过 60 秒，则下一轮立即开始，避免检测节拍继续漂移。
 
-多个测试网址使用“全部通过”语义，显示延迟取其中最大值。全部“节点 × 网址”任务会各提交一次到同一线程池，单轮不重试；一个节点要等自身最慢的网址成功、失败或超时后才形成最终节点结果。单轮耗时主要由最慢请求决定，而不是节点数量乘以超时。
+多个测试网址使用“全部通过”语义，显示延迟取其中最大值。全部“节点 × 网址”任务会各提交一次到同一线程池，单轮不重试；一个节点要等自身最慢的网址成功、失败或超时后才形成最终节点结果。线程池最多同时执行 8 项探测。任务较多时需分批执行，单轮总耗时可能超过设置的间隔。
 
 ## 5. 自动切换算法
 
 每轮执行顺序：
 
 1. 每轮开始时重读 `config.json`，从当前运行配置读取 Selector 和真实候选；嵌套 Selector 会递归展开到去重后的真实叶节点。
-2. 测试网址包含 AI Studio 时，读取当前 `/rules` 找到登录 RPC 实际命中的 Selector；页面组和 RPC 组不同时以 RPC 组作为切换目标。规则不可读时，才按配置组、AI 组名称和真实节点数量回退选择。
+2. 测试网址包含 AI Studio 时，在严格判定下根据 `/rules` 推断登录 RPC 所用的 Selector，优先于页面域名。推断不出可用组时再检查配置组和候选。
 3. 优先使用仍存在于当前组的已保存候选；若订阅更新后有已保存节点缺失或原组消失，则按递归叶节点数选择最大的可用分组，并改用该组的全部真实节点。当前节点排在本轮探测队列前面，尽早确认其状态。
 4. 并行执行当前节点和候选节点的全部 `/delay` 探测；线程池最多 8 个工作线程，每个节点全部网址结束后立即更新其状态、最大延迟、检测时间和轮次缓存。完整浏览器不参与并行探测，只在 RPC 无法判定时由一个共享实例串行回退。
 5. 严格判定开启时，对当前节点实际访问 AI Studio 网页，检查最终地址和地区提示。网页复核通过则清零连续失败计数并保持 Selector 不变。
@@ -209,7 +211,7 @@ GET /providers/proxies/{提供者名称}
 - 只有最后一个节点完成最终判定后才显示总结弹窗。
 - 严格状态判定开启时，整组并行测试先要求所有目标网址满足期望状态码；AI Studio 的登录 RPC 复核只对当前节点和实际切换候选执行，避免为每个并行节点启动浏览器。
 - 整组测试不会切换策略组。
-- 后台监控服务运行时仍可执行手动测试和切换；手动操作与守护进程共用同一套缓存切换复核逻辑，停止服务在后台线程执行以免冻住界面。
+- 后台监控服务运行时仍可执行手动测试和切换；手动操作和后台服务各自维护探测缓存，停止服务在后台线程执行以免冻住界面。
 - 分组列表刷新时，已删除或订阅替换的配置会回退到真实叶节点数最多的 Selector；不同分组中同名节点共用勾选状态，切换分组不会重置选择。
 - 订阅中的流量信息、到期信息等伪装节点通常会探测失败并显示为红色。
 
@@ -234,7 +236,7 @@ GET /providers/proxies/{提供者名称}
 
 完成配置后点击 GUI 的“启动服务”，程序会创建 `$XDG_CONFIG_HOME/systemd/user/clash-verge-node-guard.service`（未设置 `XDG_CONFIG_HOME` 时为 `~/.config/systemd/user/`），并执行等价的用户级启用与启动操作。服务使用启动 GUI 的 Python 解释器和项目绝对路径，因此会继承项目虚拟环境。
 
-该服务会在用户登录后自动启动，能够访问 Clash Verge Rev 同一桌面会话创建的 Unix Socket。GUI 的服务状态取自 `systemctl --user is-active`，不依赖 PID 文件是否残留。GUI 中的“停止服务”只停止当前服务，自动启动仍保持启用状态。
+该服务会在用户登录后自动启动，能够访问 Clash Verge Rev 同一桌面会话创建的 Unix Socket。GUI 优先查询 `systemctl --user is-active`，未确认运行时再检查 PID 文件。GUI 中的“停止服务”只停止当前服务，自动启动仍保持启用状态。
 
 用户级服务不能在没有登录该用户时可靠地访问桌面会话的 Mihomo Socket；不建议为这个场景启用 linger。需要在无桌面环境下运行时，使用下面的系统级服务方式，并改为稳定的外部控制器或确保 Socket 权限正确。
 
@@ -251,7 +253,7 @@ cd /opt/ClashVergeAutoSwitch
 
 ```ini
 [Unit]
-Description=Clash Verge 节点守护
+Description=Clash OnCall · 节点守护
 After=network-online.target
 Wants=network-online.target
 
@@ -292,7 +294,7 @@ ls -l /tmp/verge/verge-mihomo.sock
 | HTTP `400` | 策略组不包含目标节点，或请求 JSON 不正确 |
 | 节点全部超时 | 目标网址被节点出口阻断、DNS/证书问题或超时太短 |
 | 切换成功但业务流量不变 | 业务规则未引用该 Selector，或业务流量未进入 Mihomo |
-| 订阅更新后策略组不存在 | 后台会重新读取 `/proxies` 和 `/rules`，优先使用 AI Studio 登录 RPC 实际命中的 Selector；没有可用路由时才需要在 GUI 中选择有效策略组 |
+| 订阅更新后策略组不存在 | 后台会重新读取 `/proxies` 和 `/rules`，请在 GUI 和连接列表中核对生效的策略组 |
 | 切换订阅后候选名称变化 | 若已保存候选不再匹配，后台会自动探测当前策略组的全部真实节点 |
 
 ## 9. 资料来源

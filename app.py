@@ -43,7 +43,7 @@ from monitor_service import (
     resolve_runtime_group,
     switch_to_best_verified_candidate,
 )
-from service_manager import MonitorServiceManager, ServiceManagerError
+from service_manager import APP_NAME, MonitorServiceManager, ServiceManagerError
 
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -137,7 +137,7 @@ def _apply_palette(app: QApplication) -> None:
 class ConfigApp(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Clash Verge 节点守护")
+        self.setWindowTitle(APP_NAME)
         self.resize(920, 1000)
         self.setMinimumSize(780, 900)
         self._bus = _UiBus()
@@ -191,7 +191,7 @@ class ConfigApp(QMainWindow):
         root_layout.setContentsMargins(24, 20, 24, 20)
         root_layout.setSpacing(14)
 
-        title = QLabel("Clash Verge 节点守护")
+        title = QLabel(APP_NAME)
         title_font = QFont(self.font())
         title_font.setPointSize(18)
         title_font.setBold(True)
@@ -1011,7 +1011,7 @@ class ConfigApp(QMainWindow):
 
 def main() -> None:
     app = QApplication(sys.argv)
-    app.setApplicationName("Clash Verge 节点守护")
+    app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
     _apply_palette(app)
     window = ConfigApp()

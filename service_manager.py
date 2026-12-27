@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 
+APP_NAME = "Clash OnCall · 节点守护"
 SYSTEMD_USER_UNIT_NAME = "clash-verge-node-guard.service"
 
 
@@ -58,7 +59,7 @@ class MonitorServiceManager:
         return "\n".join(
             (
                 "[Unit]",
-                "Description=Clash Verge 节点守护",
+                f"Description={APP_NAME}",
                 "After=graphical-session.target",
                 "",
                 "[Service]",

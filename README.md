@@ -1,63 +1,78 @@
-# Clash Verge 节点守护
+# Clash OnCall · 节点守护
 
-跨 Windows 与 Linux 的 Mihomo/Clash Verge Rev 节点连通性监控器。默认每 60 秒并行测试已选候选以及当前节点，每个网址只请求一次，单次超时 5 秒。当前节点可用时保持不变；一旦失败，优先使用新鲜成功缓存立即切换，没有缓存时等本轮结果收齐，再切换到延迟最低且通过 AI Studio 网页复核的候选。
+Clash Verge Rev / Mihomo 节点守护工具。并行检测你常用的网站，当前节点可用时保持不变，故障时自动切换。支持 Windows 桌面、Linux 后台运行和 Google AI Studio 网页复核。
 
-## Windows
+比如你每天都要访问 GitHub 和 Docker Hub。把这两个网址填入「测试网址」，选好备用节点，Clash OnCall 就会定期检查两站的连通性。哪怕另一个节点快了 50 ms，只要当前节点还能通过检查，后台就会继续用它。
 
-1. 保持 Clash Verge Rev 运行。
-2. 双击 `clash-auto-switch.pyw`。如果系统没有关联 `.pyw`，则双击 `run_gui.bat`。
-3. 选择策略组和候选节点，保存后点击“启动服务”。
+[安装与启动](#安装与启动) · [第一次使用](#第一次使用) · [切换规则](#切换规则) · [技术文档](docs.md)
 
-测试网址支持多个值，以英文逗号分隔。所有网址都通过才认为节点可用，显示延迟取其中最大值。默认配置包含 `https://aistudio.google.com`、`https://hub.docker.com/` 和 `https://github.com/`。
+## 安装与启动
 
-“严格状态判定”默认开启。普通网址要求原始响应为 `2xx/3xx`；AI Studio 根地址会转换为 `/welcome` 并要求 `2xx`，随后自动读取本机 Playwright 登录态或浏览器登录配置，提取 Cookie、`SAPISIDHASH` 和页面中的 API key，直接检查 AI Studio 的登录 RPC。无需手动复制 API key 或 Cookie。AI Studio 页面即使返回 `200`，只要登录 RPC 返回地区/账号限制 `403` 也会判定节点不可用；轻量 RPC 无法判断时才使用一个全局共享、串行的持久浏览器进程执行 JavaScript 页面复核，识别实际跳转到地区不支持页，不会为每个候选节点启动浏览器。自动切换到候选后也会复核 AI Studio 页面；不通过的节点会跳过并继续尝试其它候选。
+准备 Python 3.10 或更高版本，并启动 Clash Verge Rev。以下命令均在项目目录执行。升级时可以继续用原来的 `clash-auto-switch.pyw`、`config.json` 和 systemd 服务名。
 
-后台每轮会重读保存的配置，并从当前运行中的 Selector 刷新节点列表。AI Studio 会根据 Mihomo 当前 `/rules` 自动找到登录 RPC 实际命中的策略组；这可能与页面域名命中的组不同。订阅更新导致已选节点有缺失或原策略组消失时，会递归统计实时 Selector 的真实叶节点，自动选择节点数最多的可用分组并探测其全部节点；策略组或 Socket 路径变化也会在下一次请求时重新发现，不需要手动修改配置。
+### Windows
 
-点击“查看节点”会打开候选节点面板，可按订阅来源筛选、勾选候选节点，并在面板内执行“立即测试”。整组测试会并行检查当前 Selector 策略组中的全部真实节点，不受候选勾选状态影响；节点可用显示为绿色延迟，不可用显示为红色“失败”，全程不切换当前策略组。不同策略组中同名节点共享勾选状态；切换分组或订阅后，已有选择会保留并投影到新分组。后台服务运行期间仍可执行手动测试与切换；停止服务在后台执行，不会冻住界面。订阅切换后界面会自动重新识别策略组与节点列表；组内没有任何勾选节点时默认全选，在全部节点中探测轮换。
-
-当前节点右侧的“测试当前节点”只探测当前节点并立即显示结果；“立即切换”优先使用 90 秒内的新鲜成功结果，按已知最大延迟选择最优候选。没有新鲜结果时才并行探测候选，并在首个可用节点结果完成后立即切换，不等待所有慢节点。
-
-主窗体日志默认只显示当前节点的探测结果，候选节点的整组结果保留在“查看节点”面板中。
-
-程序默认连接 `\\.\pipe\verge-mihomo`，无需开启外部控制端口。若双击无反应，在 PowerShell 中执行：
+在 PowerShell 中运行
 
 ```powershell
-cd D:\Desktop\ClashVergeAutoSwitch
-D:\APP\conda\python.exe app.py
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\pythonw.exe app.py
 ```
 
-## Kubuntu Linux
+以后只需运行最后一行。若启动失败，将 `pythonw.exe` 换成 `python.exe` 查看错误。程序支持 Clash Verge Rev 的本地命名管道，通常无需开启 TCP 控制端口。
 
-安装 Python 依赖（界面基于 PySide6/Qt6，原生支持 Wayland 分数缩放，无需安装 Tk）：
+### Linux 桌面
 
 ```bash
-sudo apt install python3-venv
 python3 -m venv .venv
-. .venv/bin/activate
-pip install -r requirements.txt
-chmod +x run_gui.sh
-./run_gui.sh
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python app.py
 ```
 
-Clash Verge Rev 通常通过 `/tmp/verge/verge-mihomo.sock` 提供控制接口，程序会自动发现。若 Linux 服务器没有桌面环境，可先在 Windows GUI 生成 `config.json`，迁移整个目录后运行：
+如果系统缺少 `venv`，Debian / Ubuntu 用户可先安装 `python3-venv`。程序会尝试发现本机 Mihomo 的 Unix Socket。
+
+### Linux 服务器
+
+后台进程不需要图形环境。创建虚拟环境后，安装 PyYAML 即可运行普通网址检测。
 
 ```bash
-.venv/bin/python monitor_service.py
+python3 -m venv .venv
+.venv/bin/python -m pip install "PyYAML>=6,<7"
 ```
 
-在 Linux 桌面环境中，完成配置后点击 GUI 的“启动服务”会自动创建并启用用户级 systemd 服务。此后服务会在该用户登录时自动启动，GUI 通过 systemd 查询实际运行状态；点击“停止服务”只停止当前进程，下次登录仍会自动启动。
+在项目目录新建 `config.json`。将下面的组名、节点名和 Socket 路径替换为本机实际值。这个示例会自动切换节点。
 
-若 Unix Socket 路径不同，在 `config.json` 的 `controller_socket` 填入实际路径。也可将 `controller_url` 设为仅监听本机的外部控制地址，例如 `http://127.0.0.1:9097`。
+```json
+{
+  "group": "开发工具",
+  "candidates": ["节点甲", "节点乙"],
+  "test_urls": ["https://github.com/"],
+  "controller_socket": "/path/to/mihomo.sock",
+  "failure_threshold": 2
+}
+```
+
+用 `.venv/bin/python monitor_service.py` 前台运行。确认日志中的策略组和节点符合预期后，再按[后台部署说明](docs.md#7-linux-后台运行)配置 systemd。运行用户需要能访问控制接口，并能在项目目录写入日志和 PID 文件。
+
+## 第一次使用
+
+1. **选测试网址。** 只填需要同时可用的站点，用英文逗号分隔。默认包含 AI Studio、Docker Hub 和 GitHub。只需普通网页检测时，先移除 `https://aistudio.google.com`，可以保留严格状态判定。
+2. **选策略组。** 选择目标应用实际使用的 `Selector`，建议先用直接包含节点的组。点击「测试当前节点」确认结果。
+3. **选备用节点。** 点击「查看节点」，可按订阅筛选。「立即测试」会检查整组可选节点，包括未勾选的节点。测试本身不改变选择，已启动的后台服务仍会独立工作。
+4. **保存并启动。** 点击「保存配置」和「启动服务」。关闭窗口后，后台仍可继续运行。Linux 桌面在用户级 systemd 可用时会启用登录自启，「停止服务」只停止本次运行。
+
+> **启用 AI Studio 复核前请留意登录数据。** 默认网址包含 AI Studio，严格状态判定默认开启。两者同时启用时，复核可能自动读取本机已有的 Playwright 登录态，或把浏览器 Cookie 和本地存储复制到临时目录。移除该网址即可跳过这项复核。请勿在反馈中上传登录态、控制密钥或未经脱敏的日志。
 
 ## 切换规则
 
-- 每轮先通过当前节点并发请求配置的全部测试网址，而不是只做 TCP ping。
-- AI Studio 复检接受工作台或 Google 登录入口，拒绝地区支持说明页和地区错误正文。
-- 默认连续失败 1 次即切换；可在界面中调高阈值，减少偶发网络抖动造成的频繁切换。
-- 候选节点来自当前运行配置的 Selector 策略组，并显示其 `provider-name` 订阅来源。订阅切换后若已保存节点不再存在，后台自动选择节点数最多的实时分组并改用其全部真实节点。
-- 没有任何候选节点通过测试时保持原节点。
-- 候选探测通过 Mihomo 的指定节点接口完成，不会为了测试候选而切换当前策略组。
-- `config.json` 不保存 Clash 控制密钥；程序从本机 Clash Verge Rev 配置读取。
-- AI Studio 登录态只从本机已有浏览器/Playwright 配置读取，不写入 `config.json`，也不会把 Cookie、API key 或哈希写入日志。
-- 节点延迟探测最多使用 8 个工作线程；完整浏览器只作为 RPC 无法判定时的单实例串行回退，不会随节点数量线性增加内存。
+| 场景 | 程序行为 |
+| --- | --- |
+| 日常监控 | 默认每 60 秒开始一轮，最多 8 个线程，单个网址探测超时参数为 5 秒。所有网址通过才算成功，显示其中最大延迟。 |
+| 严格状态判定 | 普通网址向内核传入预期状态 2xx 或 3xx，AI Studio 根地址改测 `/welcome` 并指定 2xx。内核返回延迟只代表初筛结果，无法确认最终页面。 |
+| AI Studio 复核 | 对当前节点和实际切入的候选额外检查登录接口或网页。识别到登录失效时会暂停本次复核，详见[复核条件](docs.md#36-ai-studio-网页复核)。 |
+| 当前节点失败 | 默认失败 1 轮就尝试切换。优先使用 90 秒内的成功记录，没有可用缓存时等待本轮结果。网络容易抖动时可将失败阈值调到 2。 |
+| 手动「立即切换」 | 优先使用界面中的近期成功记录，否则并行探测，在有可用候选时尝试切换。 |
+| 未勾选节点或订阅变化 | 空选表示使用全组。已选节点缺失或原组消失时，后台可能改用节点更多的组并扩大候选范围。订阅更新后请核对选择。 |
+
+**测速通过，应用仍连不上？** 指定节点测试由 Mihomo 发起。请打开 Clash 的连接列表，重新访问目标，检查新连接命中的规则、策略组和节点。切换后，应用已有的连接可能仍在使用原节点。更多排查方法见[常见错误](docs.md#8-常见错误)。
