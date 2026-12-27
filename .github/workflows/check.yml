@@ -32,6 +32,11 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
+      - name: 安装离屏 Qt 所需的系统库
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libxkbcommon0 libfontconfig1
       - name: 安装桌面和后台依赖
         run: python -m pip install -r requirements.txt
       - name: 验证命令行与离线测试
