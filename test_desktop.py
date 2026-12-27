@@ -105,6 +105,28 @@ class DesktopTests(unittest.TestCase):
             self.wait()
         self.assertEqual(len(w.model.results), 3)
 
+    def test_bundled_font_coverage(self):
+        from PySide6.QtGui import QTextLayout
+        layout = QTextLayout("节点监控 120 ms", self.window.current.font())
+        layout.beginLayout()
+        layout.createLine()
+        layout.endLayout()
+        runs = layout.glyphRuns()
+        self.assertTrue(runs)
+        for run in runs:
+            self.assertNotIn(0, run.glyphIndexes())
+        self.assertTrue({"Noto Sans SC", "Outfit"} <= {r.rawFont().familyName() for r in runs})
+
+    def test_chart_gaps_and_target_status(self):
+        w = self.window
+        history = [{"time": 10, "status": "ok", "delay": 30},
+                   {"time": 9, "status": "failed"}, {"time": 8, "status": "ok", "delay": 80}]
+        w._show_record({"time": 10, "history": history,
+                        "checks": {"1 · github.com": {"message": "正常", "kind": "ok", "hops": []}}})
+        self.assertEqual(w.targets_view.item(0, 1).text(), "通过")
+        self.assertIsNone(w.plot.samples[1].get("delay"))
+        self.assertFalse(w.plot.grab().isNull())
+
     def test_layout_and_navigation(self):
         w = self.window
         w.resize(840, 540)

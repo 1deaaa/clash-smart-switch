@@ -2,21 +2,20 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import threading
 import time
 from dataclasses import replace
 
 from PySide6.QtCore import QObject, QSortFilterProxyModel, Qt, QTimer, Signal, QSize
-from PySide6.QtGui import QFont, QPalette
+from PySide6.QtGui import QFont, QPalette, QFontDatabase, QColor
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
     QFrame, QGridLayout, QHBoxLayout, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
     QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QSystemTrayIcon, QTableView, QVBoxLayout, QWidget,
 )
 
-from desktop_widgets import ACCENT, BAD, INK, STYLE, NodeModel, button, card, label, rows, setup_table, symbol, table
+from desktop_widgets import ACCENT, BAD, INK, STYLE, NodeModel, button, card, label, rows, setup_table, logo, LatencyPlot, table
 from mihomo_client import MihomoClient
 from monitor_service import (
     Monitor, cache_node_result, probe_nodes_delays, switch_to_best_verified_candidate,
@@ -25,7 +24,8 @@ from oncall import client_for, diagnose
 from runtime_state import CONFIG_PATH, ROOT, pause, paused_until, status
 from service_manager import APP_NAME, MonitorServiceManager
 from settings import MonitorConfig
-from site_rules import TARGETS
+from site_rules import TARGETS, host_of
+from pathlib import Path
 
 TITLES = ["运行概览", "候选节点", "站点检查", "监控设置"]
 EVENTS = {
@@ -77,7 +77,7 @@ class ConfigApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_NAME)
-        self.setWindowIcon(symbol("logo", "white"))
+        self.setWindowIcon(logo())
         screen = self.screen().availableGeometry()
         self.resize(min(screen.width() - 40, 1080), min(screen.height() - 64, 728))
         self.setMinimumSize(840, 540)
@@ -111,52 +111,50 @@ class ConfigApp(QMainWindow):
         base = QWidget()
         base.setObjectName("base")
         self.setCentralWidget(base)
-        root = QHBoxLayout(base)
+        root = QVBoxLayout(base)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        rail = QFrame()
-        rail.setObjectName("sidebar")
-        rail.setFixedWidth(174)
-        nav = QVBoxLayout(rail)
-        nav.setContentsMargins(14, 25, 14, 22)
-        nav.setSpacing(7)
-        logo = label()
-        logo.setPixmap(self.windowIcon().pixmap(34, 34))
-        nav.addLayout(line(logo, label("OnCall", "brand"), None))
-        nav.addWidget(label("  CLASH   /   节点守护"))
-        nav.addSpacing(25)
-        self.sidebar = nav
+        mast = QFrame()
+        mast.setObjectName("mast")
+        header = QHBoxLayout(mast)
+        header.setContentsMargins(20, 0, 23, 0)
+        header.setSpacing(4)
+        mark = label()
+        mark.setPixmap(self.windowIcon().pixmap(36, 36))
+        header.addWidget(mark)
+        header.addWidget(label("OnCall", "brand"))
+        header.addSpacing(22)
         self.nav = QButtonGroup(self)
-        for i, key in enumerate(("overview", "nodes", "sites", "settings")):
-            tab = button("  " + TITLES[i], lambda _, n=i: self.show_page(n))
+        for i, title in enumerate(TITLES):
+            tab = button(title, lambda _, n=i: self.show_page(n), "tab")
+            tab.setShortcut(f"Ctrl+{i+1}")
+            tab.setToolTip(f"{title}  Ctrl+{i+1}")
             tab.setCheckable(True)
-            tab.setIcon(symbol(key))
-            tab.setIconSize(QSize(19, 19))
             self.nav.addButton(tab, i)
-            nav.addWidget(tab)
-        nav.addStretch()
-        self.service_state = label("  ●  正在读取", "online")
-        self.controller_state = label("   连接 Mihomo…")
-        self.controller_state.setWordWrap(True)
-        nav.addWidget(self.service_state)
-        nav.addWidget(self.controller_state)
-        nav.addSpacing(6)
-        nav.addWidget(button("刷新连接", self.refresh))
-        root.addWidget(rail)
+            header.addWidget(tab)
+        header.addStretch()
+        self.service_state = label("正在读取", "online")
+        header.addWidget(self.service_state)
+        header.addSpacing(9)
+        self.service_button = button("启动服务", self.toggle_service, "primary")
+        header.addWidget(self.service_button)
+        root.addWidget(mast)
         body = QVBoxLayout()
-        body.setContentsMargins(23, 18, 23, 14)
-        body.setSpacing(14)
+        body.setContentsMargins(24, 14, 24, 8)
+        body.setSpacing(12)
         root.addLayout(body, 1)
-        self.heading = label(TITLES[0], "pageTitle")
         self.groups = QComboBox()
-        self.groups.setMinimumWidth(150)
-        self.groups.setMaximumWidth(240)
+        self.groups.setMinimumWidth(196)
+        self.groups.setMaximumWidth(305)
+        self.groups.setAccessibleName("当前策略组")
         self.groups.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.groups.setToolTip("选择策略组。保存新组后会加入监控列表。")
         self.groups.currentIndexChanged.connect(self._change_group)
         self.save_button = button("保存配置", self.save)
-        self.service_button = button("启动服务", self.toggle_service, "primary")
-        body.addLayout(line(self.heading, None, self.groups, self.save_button, self.service_button))
+        self.save_button.setShortcut("Ctrl+S")
+        self.mode = label("仅观察", "badge")
+        self.pause_button = button("暂停切换", self.toggle_pause, "quiet")
+        body.addLayout(line(label("策略组", "muted"), self.groups, self.mode, None, self.pause_button, self.save_button))
         self.pages = QStackedWidget()
         self._overview()
         self._nodes()
@@ -164,13 +162,15 @@ class ConfigApp(QMainWindow):
         self._settings()
         self.show_page(0)
         body.addWidget(self.pages, 1)
-        self.notice = label("正在连接本机 Mihomo…", "muted")
-        self.notice.setWordWrap(True)
+        self.controller_state = label("连接 Mihomo…", "muted")
+        self.notice = label("", "muted")
         self.notice.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.notice.setMaximumHeight(48)
-        self.cancel_button = button("取消检查", self.cancel_task)
+        self.notice.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.cancel_button = button("取消检查", self.cancel_task, "quiet")
         self.cancel_button.hide()
-        body.addLayout(line(self.notice, None, self.cancel_button))
+        self.footer = line(self.controller_state, self.notice, self.cancel_button, button("刷新连接", self.refresh, "quiet"))
+        self.footer.setStretch(1, 1)
+        body.addLayout(self.footer)
 
     def _page(self):
         page = QWidget()
@@ -183,43 +183,59 @@ class ConfigApp(QMainWindow):
     def _overview(self):
         layout = self._page()
         block = card()
-        top = QVBoxLayout(block)
-        top.setContentsMargins(20, 14, 20, 16)
-        top.setSpacing(10)
-        self.mode = label("仅观察", "badge")
+        top = QHBoxLayout(block)
+        top.setContentsMargins(22, 17, 22, 18)
+        top.setSpacing(24)
+        left = QVBoxLayout()
+        left.setSpacing(9)
         self.current = label("等待连接", "lead")
         self.current.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.current.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.test_button = button("检查当前节点", self.check, "primary")
         self.switch_button = button("立即切换", self.switch)
-        self.pause_button = button("暂停切换", self.toggle_pause)
-        top.addLayout(line(label("当前节点", "muted"), None, self.mode))
-        top.addWidget(self.current)
-        top.addLayout(line(self.test_button, self.switch_button, None, self.pause_button))
+        self.test_button.setShortcut("Ctrl+Return")
+        self.stats = [label("—", "number"), label("—", "muted"), label("—", "muted"), label("—", "muted")]
+        left.addWidget(label("当前节点", "muted"))
+        left.addWidget(self.current)
+        left.addLayout(line(label("候选", "muted"), self.stats[1], None))
+        left.addStretch()
+        left.addLayout(line(self.test_button, self.switch_button, None))
+        top.addLayout(left, 4)
+        chart = QVBoxLayout()
+        chart.setSpacing(6)
+        chart.addLayout(line(label("最大延迟", "muted"), self.stats[0], None, label("上次检查", "muted"), self.stats[3]))
+        self.plot = LatencyPlot()
+        chart.addWidget(self.plot, 1)
+        top.addLayout(chart, 6)
         layout.addWidget(block)
-        self.stats = []
-        grid = QHBoxLayout()
-        grid.setSpacing(12)
-        for title in ("最大延迟", "已选候选", "目标网站", "最近检查"):
-            box = card()
-            stack = QVBoxLayout(box)
-            stack.setContentsMargins(15, 11, 12, 12)
-            stack.addWidget(label(title, "muted"))
-            value = label("—", "lead")
-            self.stats.append(value)
-            stack.addWidget(value)
-            grid.addWidget(box, 1)
-        layout.addLayout(grid)
+        bottom = QHBoxLayout()
+        bottom.setSpacing(14)
         history = card()
         content = QVBoxLayout(history)
-        content.setContentsMargins(16, 12, 16, 12)
-        content.addLayout(line(label("最近活动", "section"), None, label("仅显示当前策略组", "muted")))
-        self.events = table(["时间", "结果", "节点", "说明"], [90, 123, 0, 0])
+        content.setContentsMargins(16, 13, 16, 14)
+        content.setSpacing(10)
+        recent = label("最近活动", "section")
+        recent.setMinimumHeight(30)
+        content.addLayout(line(recent, None))
+        self.events = table(["时间", "结果", "节点", "说明"], [75, 96, 0, 0])
+        self.events.verticalHeader().setDefaultSectionSize(34)
         content.addWidget(self.events)
-        self.empty = label("暂无记录。可以先检查当前节点，确认可用后再启动服务。", "muted")
+        self.empty = label("检查当前节点后，这里会显示监控记录。", "muted")
         self.empty.setAlignment(Qt.AlignCenter)
         content.addWidget(self.empty, 1)
-        layout.addWidget(history, 1)
+        bottom.addWidget(history, 6)
+        info = card()
+        panel = QVBoxLayout(info)
+        panel.setContentsMargins(16, 13, 16, 14)
+        panel.setSpacing(10)
+        panel.addLayout(line(label("站点状态", "section"), self.stats[2], None,
+                             button("查看详情", lambda: self.show_page(2), "quiet")))
+        self.targets_view = table(["目标站点", "结果"], [0, 94])
+        self.targets_view.setAlternatingRowColors(False)
+        self.targets_view.verticalHeader().setDefaultSectionSize(42)
+        panel.addWidget(self.targets_view, 1)
+        bottom.addWidget(info, 4)
+        layout.addLayout(bottom, 1)
 
     def _nodes(self):
         layout = self._page()
@@ -228,6 +244,7 @@ class ConfigApp(QMainWindow):
         body.setContentsMargins(16, 16, 16, 16)
         body.setSpacing(12)
         self.search = QLineEdit()
+        self.search.setAccessibleName("搜索节点名称")
         self.search.setPlaceholderText("搜索节点名称")
         self.provider = QComboBox()
         self.provider.setMaximumWidth(195)
@@ -266,9 +283,11 @@ class ConfigApp(QMainWindow):
         self.preset.setMinimumWidth(156)
         body.addLayout(line(label("测试网址", "section"), None, self.preset, button("添加目标", self.add_url)))
         self.urls = QPlainTextEdit()
+        self.urls.setAccessibleName("测试网址，每行填写一个")
         self.urls.setPlaceholderText("每行一个 HTTP 或 HTTPS 网址")
         self.urls.setMaximumHeight(96)
         self.urls.textChanged.connect(self._counts)
+        self.urls.textChanged.connect(lambda: self._target_summary({}))
         body.addWidget(self.urls)
         self.web = QCheckBox("复核 HTTP 响应、网页跳转与站点规则")
         body.addLayout(line(self.web, None, button("编辑规则", self.edit_rules)))
@@ -310,6 +329,7 @@ class ConfigApp(QMainWindow):
             ("检查间隔", self.interval), ("连续失败", self.threshold), ("请求超时", self.timeout),
             ("备用池大小", self.standby), ("手动改选后暂停", self.hold),
         ]):
+            widget.setAccessibleName(title)
             form.addWidget(label(title, "muted"), i // 2, i % 2 * 2)
             form.addWidget(widget, i // 2, i % 2 * 2 + 1)
         body.addLayout(form)
@@ -332,7 +352,7 @@ class ConfigApp(QMainWindow):
     def show_page(self, index):
         self.pages.setCurrentIndex(index)
         self.nav.button(index).setChecked(True)
-        self.heading.setText(TITLES[index])
+
 
     def _tray(self):
         self.tray = None
@@ -347,7 +367,7 @@ class ConfigApp(QMainWindow):
         self.tray.setToolTip(APP_NAME)
         self.tray.activated.connect(lambda reason: self.restore() if reason == QSystemTrayIcon.Trigger else None)
         self.tray.show()
-        self.sidebar.addWidget(button("最小化到托盘", self.hide))
+        self.footer.addWidget(button("收至托盘", self.hide, "quiet"))
 
     def restore(self):
         self.showNormal()
@@ -373,7 +393,7 @@ class ConfigApp(QMainWindow):
         self.groups.clear()
         self.groups.addItem("选择策略组…", "")
         for group in names:
-            self.groups.addItem(("●  " if group in self.profiles else "") + group, group)
+            self.groups.addItem(group if group in self.profiles else f"{group}  (未保存)", group)
         self.groups.setCurrentIndex(max(0, self.groups.findData(chosen)))
         self.groups.blockSignals(False)
         if not hasattr(self, "draft") or chosen != self.active:
@@ -411,6 +431,7 @@ class ConfigApp(QMainWindow):
         self.hold.setValue(cfg.manual_hold_minutes)
         self.search.clear()
         self.sites.setRowCount(0)
+        self._target_summary({})
         self.routes.setText("单次诊断会经本机代理访问网站，并查看相关活动连接。")
         self._update_nodes(reset=True)
         self._show_record(status(name) if name else {})
@@ -625,16 +646,38 @@ class ConfigApp(QMainWindow):
         self.save_button.setEnabled(bool(self.active))
         self.service_button.setEnabled(self.running or bool(self.active))
         self.service_button.setText("停止服务" if self.running else "启动服务")
-        self.service_state.setText("  ●  服务运行中" if self.running else "  ○  服务已停止")
-        self.service_state.setStyleSheet("color: #81E5CB;" if self.running else "color: #C5D6E7;")
+        self.service_state.setText("服务运行中" if self.running else "服务已停止")
+        self.service_state.setStyleSheet(f"color: {ACCENT if self.running else '#626A7C'};")
+        self.service_button.setObjectName("danger" if self.running else "primary")
+        self.service_button.style().unpolish(self.service_button)
+        self.service_button.style().polish(self.service_button)
+
+    def _target_summary(self, checks):
+        kinds = {"ok": "通过", "transport": "网络异常", "access": "访问受限", "limited": "已限流",
+                 "login": "需登录", "server": "服务异常", "challenge": "需验证", "portal": "需认证"}
+        entries = []
+        for index, url in enumerate(self._targets(), 1):
+            try:
+                host = host_of(url)
+            except ValueError:
+                continue
+            item = checks.get(f"{index} · {host}", {})
+            text = kinds.get(item.get("kind"), "待确认" if item else "未检查")
+            entries.append((host, text))
+        rows(self.targets_view, entries)
+        for row, (_, text) in enumerate(entries):
+            self.targets_view.item(row, 1).setForeground(QColor(
+                ACCENT if text == "通过" else "#767A8C" if text == "未检查" else BAD))
 
     def _show_checks(self, checks):
+        self._target_summary(checks)
         rows(self.sites, [(host, info["message"], " → ".join(info["hops"]) or "—")
                           for host, info in checks.items()])
 
     def _show_record(self, record):
         history = sorted([*self.local_events, *record.get("history", [])], key=lambda r: r["time"], reverse=True)
         latest = history[0] if history else {}
+        self.plot.load(history)
         self.stats[0].setText(f"{latest['delay']} ms" if latest.get("delay") else "—")
         self.stats[3].setText(clock(latest.get("time")))
         self.events.setVisible(bool(history))
@@ -645,6 +688,10 @@ class ConfigApp(QMainWindow):
                                    f"{item['delay']} ms" if item.get("delay") else "—"))
             for item in history[:50]
         ])
+        for index, event in enumerate(history[:50]):
+            kind = event["status"]
+            if kind != "ok":
+                self.events.item(index, 1).setForeground(QColor(ACCENT if kind == "switched" else BAD))
         if record.get("checks") and latest.get("time") == record.get("time"):
             self._show_checks(record["checks"])
         self.stamp = record.get("time")
@@ -695,7 +742,7 @@ class ConfigApp(QMainWindow):
             self.running = running
             first = not self.graph
             self.graph = graph
-            self.controller_state.setText("   Mihomo 已连接" if graph else "   Mihomo 未连接")
+            self.controller_state.setText("Mihomo 已连接" if graph else "Mihomo 未连接")
             if list(self.groups.itemData(i) for i in range(1, self.groups.count())) != list(
                     dict.fromkeys([*self.profiles, *(g for g, p in graph.items() if p.get("type") == "Selector")])):
                 self._set_groups()
@@ -709,7 +756,7 @@ class ConfigApp(QMainWindow):
             elif self.active not in graph:
                 self.notify("策略组已从订阅中移除，请核对配置", error=True)
             elif first:
-                self.notify("已连接本机 Mihomo")
+                self.notify("")
 
         def failed(message):
             self.refreshing = False
@@ -726,7 +773,7 @@ class ConfigApp(QMainWindow):
         self.busy = True
         self.cancel = threading.Event()
         self.notify(text)
-        for widget in (self.pages, self.groups, self.save_button, self.service_button):
+        for widget in (self.pages, self.groups, self.save_button, self.service_button, self.pause_button):
             widget.setEnabled(False)
         self.cancel_button.setVisible(cancellable)
 
@@ -917,7 +964,7 @@ def create_app():
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
     palette = QPalette()
-    palette.setColor(QPalette.Window, "#F3F6F9")
+    palette.setColor(QPalette.Window, "#F5F6F9")
     palette.setColor(QPalette.Base, "#FFFFFF")
     palette.setColor(QPalette.Text, INK)
     palette.setColor(QPalette.WindowText, INK)
@@ -925,8 +972,13 @@ def create_app():
     palette.setColor(QPalette.ButtonText, INK)
     palette.setColor(QPalette.Highlight, ACCENT)
     app.setPalette(palette)
-    if os.name == "nt":
-        app.setFont(QFont("Microsoft YaHei UI", 10))
+    fonts = Path(__file__).resolve().parent / "assets" / "fonts"
+    for name in ("NotoSansSC", "Outfit"):
+        QFontDatabase.addApplicationFont(str(fonts / (name + ".ttf")))
+    font = QFont()
+    font.setFamilies(["Outfit", "Noto Sans SC", "Microsoft YaHei UI", "Noto Sans CJK SC", "WenQuanYi Micro Hei"])
+    font.setPixelSize(14)
+    app.setFont(font)
     app.setStyleSheet(STYLE)
     return app
 

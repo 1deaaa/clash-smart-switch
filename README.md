@@ -10,6 +10,8 @@ Clash Verge Rev / Mihomo 节点守护工具。并行检测你常用的网站，�
 
 ## 安装与启动
 
+桌面程序内置 [Noto Sans SC](assets/fonts/NotoSansSC-OFL.txt) 和 [Outfit](assets/fonts/Outfit-OFL.txt)，Windows 与 Linux 均无需单独安装字体。
+
 准备 Python 3.10 或更高版本，并启动 Clash Verge Rev。以下命令均在项目目录执行。升级时可以继续用原来的 `clash-auto-switch.pyw`、`config.json` 和 systemd 服务名。
 
 ### Windows
