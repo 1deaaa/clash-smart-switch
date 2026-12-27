@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 
-APP_NAME = "Clash OnCall · 节点守护"
+APP_NAME = "Clash 节点自动切换 | Clash Auto Failover"
 SYSTEMD_USER_UNIT_NAME = "clash-verge-node-guard.service"
 
 

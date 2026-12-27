@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-import oncall
+import clash_switch
 import runtime_state
 from monitor_service import Monitor, MonitorConfig, probe_nodes_delays
 from test_switch_guard import MemoryController
@@ -20,7 +20,7 @@ class SchedulerTests(unittest.TestCase):
         self.path = pathlib.Path(temp.name)
         for key, value in [("runtime_state.STATE_DIR", self.path), ("settings.STATE_DIR", self.path),
                            ("settings.CONFIG_PATH", self.path / "config.json"),
-                           ("oncall.CONFIG_PATH", self.path / "config.json")]:
+                           ("clash_switch.CONFIG_PATH", self.path / "config.json")]:
             p = patch(key, value)
             p.start()
             self.addCleanup(p.stop)
@@ -75,8 +75,8 @@ class SchedulerTests(unittest.TestCase):
 
     def test_cli_creates_read_only_profile_and_never_overwrites(self):
         with redirect_stdout(io.StringIO()):
-            self.assertEqual(oncall.main(["init", "--group", "开发", "--json"]), 0)
-            self.assertEqual(oncall.main(["init", "--group", "会议", "--json"]), 2)
+            self.assertEqual(clash_switch.main(["init", "--group", "开发", "--json"]), 0)
+            self.assertEqual(clash_switch.main(["init", "--group", "会议", "--json"]), 2)
         config = MonitorConfig.load()
         self.assertTrue(config.observe_only)
         self.assertEqual(config.group, "开发")

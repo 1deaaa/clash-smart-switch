@@ -1,8 +1,8 @@
-# Clash OnCall · 节点守护
+# Clash 节点自动切换 | Clash Auto Failover
 
 Clash Verge Rev / Mihomo 节点守护工具。并行检测你常用的网站，当前节点可用时保持不变，故障时自动切换。支持 Windows 桌面、Linux 后台运行和 Google AI Studio 网页复核。
 
-比如你每天都要访问 GitHub 和 Docker Hub。把这两个网址填入「测试网址」，选好备用节点，Clash OnCall 就会定期检查两站的连通性。哪怕另一个节点快了 50 ms，只要当前节点还能通过检查，后台就会继续用它。
+比如你每天都要访问 GitHub 和 Docker Hub。把这两个网址填入「测试网址」，选好备用节点，程序就会定期检查两站的连通性。哪怕另一个节点快了 50 ms，只要当前节点还能通过检查，后台就会继续用它。
 
 [安装与启动](#安装与启动) · [第一次使用](#第一次使用) · [切换规则](#切换规则) · [技术文档](docs.md)
 
@@ -12,11 +12,13 @@ Clash Verge Rev / Mihomo 节点守护工具。并行检测你常用的网站，�
 
 桌面程序内置 [Noto Sans SC](assets/fonts/NotoSansSC-OFL.txt) 和 [Outfit](assets/fonts/Outfit-OFL.txt)，Windows 与 Linux 均无需单独安装字体。
 
-准备 Python 3.10 或更高版本，并启动 Clash Verge Rev。以下命令均在项目目录执行。升级时可以继续用原来的 `clash-auto-switch.pyw`、`config.json` 和 systemd 服务名。
+源码运行请准备 Python 3.10 或更高版本，并启动 Clash Verge Rev 或本机 Mihomo。以下命令均在项目目录执行。升级时可以继续用原来的 `clash-auto-switch.pyw`、`config.json` 和 systemd 服务名。
 
 ### Windows
 
-在 PowerShell 中运行
+**便携版**　解压完整的 `Clash-Auto-Failover-Windows.zip` 后，在可写目录双击 `Clash-Auto-Failover.exe`，命令行入口是 `clash_switch.exe`。请保留同目录的 `_internal`。便携版支持 HTTP 和 HTML 检查，需要执行 JavaScript 时请使用源码版并安装可选的 Playwright。
+
+**源码版**　在 PowerShell 中运行
 
 ```powershell
 python -m venv .venv
@@ -48,24 +50,24 @@ python3 -m venv .venv
 用命令行选择组并先做只读检查。请替换示例组名。没有 Clash Verge Rev 时，可在 `groups` 和 `init` 后分别加上 `--controller http://127.0.0.1:9090`，通过环境变量 `CLASH_SWITCH_SECRET` 提供控制密钥。
 
 ```bash
-.venv/bin/python oncall.py groups
-.venv/bin/python oncall.py init --group "开发工具" --url https://github.com/
-.venv/bin/python oncall.py check --json
-.venv/bin/python oncall.py doctor docker
-.venv/bin/python oncall.py run
+.venv/bin/python clash_switch.py groups
+.venv/bin/python clash_switch.py init --group "开发工具" --url https://github.com/
+.venv/bin/python clash_switch.py check --json
+.venv/bin/python clash_switch.py doctor docker
+.venv/bin/python clash_switch.py run
 ```
 
 `init` 不覆盖已有配置。新配置默认只观察，确认选择后在 `config.json` 将 `observe_only` 改为 `false` 启用自动切换。后台支持热加载。更多命令与[部署说明](docs.md#7-linux-后台运行)见技术文档。
 
 ## 第一次使用
 
-1. 右上角选择一个包含实际节点的 `Selector`。在「运行概览」检查当前节点，确认该组确实服务于目标应用。
+1. 在顶部选择一个包含实际节点的 `Selector`。在「运行概览」检查当前节点，确认该组确实服务于目标应用。
 2. 进入「站点检查」，每行填写一个网址，或从下拉列表添加常用目标。点击「诊断网站」查看响应、跳转和当前活动连接。
 3. 在「候选节点」点击「全组测速」。默认跟随整组，如需限制范围，请关闭「跟随整组」，再按名称或订阅来源筛选勾选。
 4. 在「监控设置」调整阈值。新组默认仅观察，取消勾选后才会自动切换。保存并启动服务。需要同时守护另一个组时，选择新组并保存，原组仍在监控。
 5. 开会或下载前可在概览中「暂停切换」。关闭窗口不停止服务。Linux 桌面在用户级 systemd 可用时会启用登录自启，可在「监控设置」取消。
 
-> **升级提示**　默认使用无凭据请求，已移除个人浏览器配置自动查找和复制。原来的全局跳转白名单和关键词不再生效，请按[站点规则](docs.md)分别配置。旧版 Node.js 浏览器探测已改为可选的 Python Playwright。
+> **升级提示**　默认使用无凭据请求，已移除个人浏览器配置自动查找和复制。原来的全局跳转白名单和关键词不再生效，请按[站点规则](docs.md)分别配置。旧版 Node.js 浏览器探测已改为可选的 Python Playwright。原 `oncall.py` 命令仍可使用。
 
 ## 切换规则
 

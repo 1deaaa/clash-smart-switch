@@ -26,7 +26,7 @@ def fetch_page(port: int, url: str, deadline: float) -> Page:
         path = parts._replace(fragment="").geturl()
     try:
         connection.request("GET", path, headers={
-            "User-Agent": "Clash-OnCall/1.0", "Accept": "*/*", "Accept-Encoding": "identity",
+            "User-Agent": "Clash-Auto-Failover/1.0", "Accept": "*/*", "Accept-Encoding": "identity",
         })
         response = connection.getresponse()
         headers = {k.lower(): v for k, v in response.getheaders()}

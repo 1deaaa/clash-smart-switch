@@ -107,6 +107,8 @@ class DesktopTests(unittest.TestCase):
 
     def test_bundled_font_coverage(self):
         from PySide6.QtGui import QTextLayout
+        self.window.current.ensurePolished()
+        self.window.notice.ensurePolished()
         layout = QTextLayout("节点监控 120 ms", self.window.current.font())
         layout.beginLayout()
         layout.createLine()
@@ -115,6 +117,13 @@ class DesktopTests(unittest.TestCase):
         self.assertTrue(runs)
         for run in runs:
             self.assertNotIn(0, run.glyphIndexes())
+            self.assertEqual(run.rawFont().styleName(), "SemiBold")
+        body = QTextLayout("站点 120 ms", self.window.notice.font())
+        body.beginLayout()
+        body.createLine()
+        body.endLayout()
+        for run in body.glyphRuns():
+            self.assertEqual(run.rawFont().styleName(), "Regular")
         self.assertTrue({"Noto Sans SC", "Outfit"} <= {r.rawFont().familyName() for r in runs})
 
     def test_chart_gaps_and_target_status(self):

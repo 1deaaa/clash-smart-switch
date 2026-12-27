@@ -1,4 +1,4 @@
-# Clash OnCall · 节点守护技术文档
+# Clash 节点自动切换 | 技术文档
 
 本文档记录本项目使用的 Clash Verge Rev / Mihomo 控制方式、节点切换 API、配置参数和 Linux 部署注意事项。资料核对日期：2026-07-12。
 
@@ -239,7 +239,7 @@ GET /providers/proxies/{提供者名称}
 
 ### 无桌面命令
 
-运行 `python oncall.py --help`。除 run 外均支持 `--json`。日常管理命令可用 `--group` 指定单组。
+运行 `python clash_switch.py --help`。除 run 外均支持 `--json`。日常管理命令可用 `--group` 指定单组。
 
 | 命令 | 行为 |
 | --- | --- |
@@ -281,7 +281,7 @@ cd /opt/ClashVergeAutoSwitch
 
 ```ini
 [Unit]
-Description=Clash OnCall · 节点守护
+Description=Clash 节点自动切换 | Clash Auto Failover
 After=network-online.target
 Wants=network-online.target
 

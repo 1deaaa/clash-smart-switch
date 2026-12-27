@@ -1,4 +1,4 @@
-"""Clash OnCall 桌面控制台。耗时任务只接收配置快照，界面更新统一回到主线程。"""
+"""Clash 节点自动切换 桌面控制台。耗时任务只接收配置快照，界面更新统一回到主线程。"""
 from __future__ import annotations
 
 import json
@@ -20,7 +20,7 @@ from mihomo_client import MihomoClient
 from monitor_service import (
     Monitor, cache_node_result, probe_nodes_delays, switch_to_best_verified_candidate,
 )
-from oncall import client_for, diagnose
+from clash_switch import client_for, diagnose
 from runtime_state import CONFIG_PATH, ROOT, pause, paused_until, status
 from service_manager import APP_NAME, MonitorServiceManager
 from settings import MonitorConfig
@@ -122,8 +122,8 @@ class ConfigApp(QMainWindow):
         mark = label()
         mark.setPixmap(self.windowIcon().pixmap(36, 36))
         header.addWidget(mark)
-        header.addWidget(label("OnCall", "brand"))
-        header.addSpacing(22)
+        header.addWidget(label("Clash 自动切换", "brand"))
+        header.addSpacing(16)
         self.nav = QButtonGroup(self)
         for i, title in enumerate(TITLES):
             tab = button(title, lambda _, n=i: self.show_page(n), "tab")
@@ -973,8 +973,10 @@ def create_app():
     palette.setColor(QPalette.Highlight, ACCENT)
     app.setPalette(palette)
     fonts = Path(__file__).resolve().parent / "assets" / "fonts"
-    for name in ("NotoSansSC", "Outfit"):
-        QFontDatabase.addApplicationFont(str(fonts / (name + ".ttf")))
+    # Linux 的部分 Qt 字体后端会把可变字体固定在最细轴，显式加载两个静态字重。
+    for face in ("NotoSansSC", "Outfit"):
+        for weight in ("Regular", "SemiBold"):
+            QFontDatabase.addApplicationFont(str(fonts / f"{face}-{weight}.ttf"))
     font = QFont()
     font.setFamilies(["Outfit", "Noto Sans SC", "Microsoft YaHei UI", "Noto Sans CJK SC", "WenQuanYi Micro Hei"])
     font.setPixelSize(14)
@@ -991,7 +993,18 @@ def main():
 
 
 if __name__ == "__main__":
-    if "--service" in sys.argv:
+    if "--self-test" in sys.argv:
+        qt = create_app()
+        window = ConfigApp()
+        from PySide6.QtGui import QTextLayout
+        layout = QTextLayout("节点检查 123", window.current.font())
+        layout.beginLayout()
+        layout.createLine()
+        layout.endLayout()
+        fonts = {run.rawFont().familyName() for run in layout.glyphRuns()}
+        if window.grab().isNull() or not {"Noto Sans SC", "Outfit"} <= fonts:
+            sys.exit(1)
+    elif "--service" in sys.argv:
         from monitor_service import main as run_service
         run_service()
     else:
