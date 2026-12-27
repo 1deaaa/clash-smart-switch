@@ -50,6 +50,8 @@ _NON_NODE_PROXY_TYPES = frozenset(
     }
 )
 _EXCLUDED_TYPES = {kind.casefold() for kind in _NON_NODE_PROXY_TYPES}
+
+
 @dataclass(slots=True)
 class ControllerSettings:
     url: str = ""
@@ -422,6 +424,10 @@ class MihomoClient:
         proxies: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[str, list[dict[str, str]]]:
         proxies = proxies if proxies is not None else self.proxies()
+        return self.parse_selector(proxies, group, resolve_current)
+
+    @staticmethod
+    def parse_selector(proxies, group, resolve_current=True):
         group_data = proxies.get(group, {})
         if group_data.get("type") != "Selector":
             raise MihomoError(f"找不到 Selector 策略组：{group}")
@@ -439,7 +445,7 @@ class MihomoClient:
                     break
                 current = nested
 
-        candidates = self._selector_leaf_candidates(proxies, group)
+        candidates = MihomoClient._selector_leaf_candidates(proxies, group)
         return current, candidates
 
     @staticmethod

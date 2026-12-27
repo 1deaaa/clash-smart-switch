@@ -4,7 +4,6 @@ import pathlib
 from unittest.mock import Mock, patch
 
 from site_rules import Outcome
-from app import ConfigApp, filter_current_node_logs
 from mihomo_client import (
     ControllerSettings,
     MihomoClient,
@@ -146,13 +145,6 @@ class MonitorRecoveryTests(unittest.TestCase):
 
         self.assertEqual(first, second)
 
-    def test_current_node_log_includes_switch_event(self):
-        lines = [
-            "2026-01-01 [INFO] 已使用本轮缓存切换：旧节点 -> 新节点（300 ms，缓存 1.0 秒）",
-        ]
-
-        self.assertEqual(filter_current_node_logs(lines, "新节点"), lines)
-
     def test_failed_probe_invalidates_recent_success(self):
         config = MonitorConfig(group="🤖AI网站", candidates=["候选甲"])
         cache = {}
@@ -195,19 +187,6 @@ class MonitorRecoveryTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "probe_unavailable")
         self.assertEqual(client.selections, [])
-
-    def test_group_selection_projection_is_shared_by_node_name(self):
-        app = ConfigApp.__new__(ConfigApp)
-        app.selected_candidates = {"重复节点", "仅甲组"}
-        app._group_live_candidate_names = {
-            "甲组": {"重复节点", "仅甲组"},
-            "乙组": {"重复节点", "仅乙组"},
-        }
-
-        app._sync_group_selection_maps()
-
-        self.assertEqual(app._group_selected_candidates["甲组"], {"重复节点", "仅甲组"})
-        self.assertEqual(app._group_selected_candidates["乙组"], {"重复节点"})
 
     def test_missing_group_requires_explicit_selection(self):
         with self.assertRaises(MihomoError):
@@ -354,57 +333,6 @@ class MonitorRecoveryTests(unittest.TestCase):
 
         self.assertEqual(switched["selected"], "候选乙")
         self.assertEqual(client.selected, "候选乙")
-
-
-class GuiAutoRefreshTests(unittest.TestCase):
-    def _stub(self, known_groups, live_names):
-        app = ConfigApp.__new__(ConfigApp)
-        app._closing = False
-        app._manual_task_running = False
-        app._current_node_refreshing = False
-        app._known_group_names = set(known_groups)
-        app._candidate_group = "组"
-        app._live_candidate_names = set(live_names)
-        app.group_menu = Mock()
-        app.group_menu.currentText.return_value = "组"
-        app.refresh_groups = Mock()
-        app.refresh_candidates = Mock()
-        app._set_current_node = Mock()
-        app._client = Mock()
-        app._background = lambda func, success=None, failure=None: success(func())
-        return app
-
-    def _client_of(self, app, proxies, snapshot):
-        client = app._client.return_value
-        client.proxies.return_value = proxies
-        client.selector_group_snapshot.return_value = snapshot
-        return client
-
-    def test_group_set_change_triggers_group_refresh(self):
-        app = self._stub({"组"}, {"节点甲"})
-        self._client_of(
-            app,
-            {"组": {"type": "Selector"}, "新组": {"type": "Selector"}},
-            ("节点甲", [{"name": "节点甲"}]),
-        )
-        app._refresh_current_node()
-        app.refresh_groups.assert_called_once_with()
-        app.refresh_candidates.assert_not_called()
-
-    def test_member_replacement_triggers_candidate_refresh(self):
-        app = self._stub({"组"}, {"节点甲"})
-        self._client_of(app, {"组": {"type": "Selector"}}, ("节点乙", [{"name": "节点乙"}]))
-        app._refresh_current_node()
-        app.refresh_candidates.assert_called_once_with()
-        app.refresh_groups.assert_not_called()
-
-    def test_stable_subscription_only_updates_current_node(self):
-        app = self._stub({"组"}, {"节点甲"})
-        self._client_of(app, {"组": {"type": "Selector"}}, ("节点甲", [{"name": "节点甲"}]))
-        app._refresh_current_node()
-        app.refresh_groups.assert_not_called()
-        app.refresh_candidates.assert_not_called()
-        app._set_current_node.assert_called_once_with("节点甲")
 
 
 if __name__ == "__main__":

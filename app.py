@@ -1,974 +1,946 @@
+"""Clash OnCall 桌面控制台。耗时任务只接收配置快照，界面更新统一回到主线程。"""
 from __future__ import annotations
 
-import copy
+import json
 import os
-import pathlib
-import subprocess
 import sys
 import threading
 import time
-import urllib.parse
+from dataclasses import replace
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QFont, QPalette
+from PySide6.QtCore import QObject, QSortFilterProxyModel, Qt, QTimer, Signal, QSize
+from PySide6.QtGui import QFont, QPalette
 from PySide6.QtWidgets import (
-    QApplication,
-    QCheckBox,
-    QComboBox,
-    QDialog,
-    QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QMainWindow,
-    QMessageBox,
-    QPlainTextEdit,
-    QPushButton,
-    QScrollArea,
-    QSizePolicy,
-    QVBoxLayout,
-    QWidget,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+    QFrame, QGridLayout, QHBoxLayout, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+    QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QSystemTrayIcon, QTableView, QVBoxLayout, QWidget,
 )
 
-from mihomo_client import ControllerSettings, MihomoClient, MihomoError
+from desktop_widgets import ACCENT, BAD, INK, STYLE, NodeModel, button, card, label, rows, setup_table, symbol, table
+from mihomo_client import MihomoClient
 from monitor_service import (
-    CONFIG_PATH,
-    LOG_PATH,
-    MonitorConfig,
-    check_websites, require_success,
-    cache_node_result,
-    probe_nodes_delays,
-    resolve_runtime_group,
-    switch_to_best_verified_candidate,
+    Monitor, cache_node_result, probe_nodes_delays, switch_to_best_verified_candidate,
 )
-from service_manager import APP_NAME, MonitorServiceManager, ServiceManagerError
+from oncall import client_for, diagnose
+from runtime_state import CONFIG_PATH, ROOT, pause, paused_until, status
+from service_manager import APP_NAME, MonitorServiceManager
+from settings import MonitorConfig
+from site_rules import TARGETS
+
+TITLES = ["运行概览", "候选节点", "站点检查", "监控设置"]
+EVENTS = {
+    "ok": "检查通过", "switched": "已切换", "failed": "等待复查", "probe_unavailable": "需要检查",
+    "observing": "观察到故障", "paused": "已暂停", "protected": "保持选择",
+    "no_candidate": "无可用备用", "error": "检查出错", "stopped": "已停止",
+}
 
 
-ROOT = pathlib.Path(__file__).resolve().parent
-GRAY_TEXT = "#9ca3af"
-
-
-def filter_current_node_logs(lines: list[str], current: str, limit: int = 40) -> list[str]:
-    """只保留日志中的当前节点探测结果。"""
-    if not current:
-        return []
-    markers = (
-        f"节点可用：{current}，",
-        f"节点不可用：{current}（",
-        f"当前节点探测失败（",
-        f"-> {current}",
-        f"切换到 {current}",
-    )
-    filtered = []
-    for line in lines:
-        if markers[0] in line or markers[1] in line:
-            filtered.append(line)
-        elif markers[2] in line and f"：{current}（" in line:
-            filtered.append(line)
-        elif markers[3] in line or markers[4] in line:
-            filtered.append(line)
-    return filtered[-limit:]
-
-
-def test_group_candidates(client, config: MonitorConfig, candidates, on_result=None):
-    """并行测试策略组全部候选，测试期间不切换节点。"""
-    proxies = client.proxies()
-    groups = {name: item for name, item in proxies.items() if item.get("type") == "Selector"}
-    runtime_group = resolve_runtime_group(config, groups, proxies)
-    config.group = runtime_group
-    _, live_candidates = client.selector_group_snapshot(runtime_group, proxies=proxies)
-    live_names = [item["name"] for item in live_candidates]
-    live_name_set = set(live_names)
-    requested_names = [item["name"] if isinstance(item, dict) else str(item) for item in candidates]
-    names = [name for name in requested_names if name in live_name_set] or live_names
-    if not names:
-        raise ValueError(f"策略组没有可测试的真实节点：{runtime_group}")
-
-    def report(name, result):
-        result["final"] = True
-        if on_result:
-            on_result(name, result)
-
-    return probe_nodes_delays(client, config, names, report)
-
-
-class _UiBus(QObject):
-    """把后台线程的回调排队到 UI 线程执行。"""
-
+class Bus(QObject):
     call = Signal(object)
 
 
-def _apply_palette(app: QApplication) -> None:
-    if app.styleHints().colorScheme() != Qt.ColorScheme.Dark:
-        return
-    palette = QPalette()
-    palette.setColor(QPalette.Window, QColor(43, 43, 43))
-    palette.setColor(QPalette.WindowText, QColor(220, 220, 220))
-    palette.setColor(QPalette.Base, QColor(32, 32, 32))
-    palette.setColor(QPalette.AlternateBase, QColor(43, 43, 43))
-    palette.setColor(QPalette.Text, QColor(220, 220, 220))
-    palette.setColor(QPalette.Button, QColor(55, 55, 55))
-    palette.setColor(QPalette.ButtonText, QColor(220, 220, 220))
-    palette.setColor(QPalette.Highlight, QColor(42, 130, 218))
-    palette.setColor(QPalette.HighlightedText, QColor(255, 255, 255))
-    palette.setColor(QPalette.ToolTipBase, QColor(43, 43, 43))
-    palette.setColor(QPalette.ToolTipText, QColor(220, 220, 220))
-    palette.setColor(QPalette.PlaceholderText, QColor(160, 160, 160))
-    palette.setColor(QPalette.Disabled, QPalette.Text, QColor(120, 120, 120))
-    palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(120, 120, 120))
-    app.setPalette(palette)
+class NodeFilter(QSortFilterProxyModel):
+    def __init__(self):
+        super().__init__()
+        self.query = ""
+        self.provider = ""
+
+    def filterAcceptsRow(self, row, parent):
+        node = self.sourceModel().nodes[row]
+        return (not self.provider or self.provider == node["provider"]) and self.query in node["name"].casefold()
+
+
+def line(*widgets):
+    layout = QHBoxLayout()
+    layout.setSpacing(10)
+    for w in widgets:
+        if w is None:
+            layout.addStretch()
+        else:
+            layout.addWidget(w)
+    return layout
+
+
+def clock(timestamp):
+    return time.strftime("%H:%M:%S", time.localtime(timestamp)) if timestamp else "—"
+
+
+def spin(low, high, suffix=""):
+    box = QSpinBox()
+    box.setRange(low, high)
+    box.setSuffix(suffix)
+    box.setMinimumWidth(100)
+    return box
 
 
 class ConfigApp(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_NAME)
-        self.resize(920, 1000)
-        self.setMinimumSize(780, 900)
-        self._bus = _UiBus()
-        self._bus.call.connect(lambda fn: fn())
-        self._closing = False
-        self.config_data = MonitorConfig.load()
-        self.candidate_vars: dict[str, QCheckBox] = {}
-        self.node_status_labels: dict[str, QLabel] = {}
-        self.node_test_results: dict[str, dict[str, object]] = {}
-        self.selected_candidates = set(self.config_data.candidates)
-        self._live_candidate_names: set[str] = set()
-        self._candidate_group = ""
-        self._group_live_candidate_names: dict[str, set[str]] = {}
-        # 勾选状态按节点名称全局保存；同名节点出现在多个策略组时，所有视图共享一个状态。
-        self._group_selected_candidates: dict[str, set[str]] = {}
-        if self.config_data.group:
-            self._group_selected_candidates[self.config_data.group] = set(self.config_data.candidates)
-        self.provider_filter = "全部订阅"
-        self._selection_anchor: str | None = None
-        self._visible_candidate_names: list[str] = []
-        self.process: subprocess.Popen[str] | None = None
-        self.service_manager = MonitorServiceManager(ROOT)
-        self._current_node_refreshing = False
-        self.current_node_name = ""
-        self._nodes_window: QDialog | None = None
-        self.nodes_frame: QWidget | None = None
-        self.nodes_layout: QGridLayout | None = None
-        self.provider_menu: QComboBox | None = None
-        self.test_button: QPushButton | None = None
-        self.node_name_widgets: dict[str, QCheckBox] = {}
-        self.node_test_cache: dict[str, dict[str, object]] = {}
-        self._manual_round_id = 0
-        self._manual_task_running = False
-        self._manual_log_entries: list[tuple[str, str]] = []
-        self._last_log_text = ""
-        self._groups_request_id = 0
-        self._candidates_request_id = 0
-        self._known_group_names: set[str] = set()
-        self._all_candidates: list[dict[str, str]] = []
-        self._status_timer = QTimer(self)
-        self._status_timer.setSingleShot(True)
-        self._status_timer.timeout.connect(self._run_status_refresh)
+        self.setWindowIcon(symbol("logo", "white"))
+        screen = self.screen().availableGeometry()
+        self.resize(min(screen.width() - 40, 1080), min(screen.height() - 64, 728))
+        self.setMinimumSize(840, 540)
+        self.bus = Bus()
+        self.bus.call.connect(lambda callback: callback(), Qt.QueuedConnection)
+        self.closed = threading.Event()
+        self.cancel = threading.Event()
+        self.manager = MonitorServiceManager(ROOT)
+        self.running = self.refreshing = self.busy = False
+        self.active = ""
+        self.graph = {}
+        self.stamp = None
+        self.local_events = []
+        self.config_error = ""
+        try:
+            self.base = MonitorConfig.load()
+        except (ValueError, OSError) as exc:
+            self.base = MonitorConfig(observe_only=True)
+            self.config_error = f"配置读取失败，请修复后重新打开：{exc}"
+        self.profiles = {p.group: p for p in self.base.profiles() if p.group}
+        self.saved_revision = self._revision()
         self._build()
-        QTimer.singleShot(200, self.refresh_groups)
-        self._schedule_status_refresh(1000)
+        self._tray()
+        self._set_groups()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(5000)
+        QTimer.singleShot(0, self.refresh)
 
-    def _build(self) -> None:
-        central = QWidget(self)
-        self.setCentralWidget(central)
-        root_layout = QVBoxLayout(central)
-        root_layout.setContentsMargins(24, 20, 24, 20)
-        root_layout.setSpacing(14)
+    def _build(self):
+        base = QWidget()
+        base.setObjectName("base")
+        self.setCentralWidget(base)
+        root = QHBoxLayout(base)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        rail = QFrame()
+        rail.setObjectName("sidebar")
+        rail.setFixedWidth(174)
+        nav = QVBoxLayout(rail)
+        nav.setContentsMargins(14, 25, 14, 22)
+        nav.setSpacing(7)
+        logo = label()
+        logo.setPixmap(self.windowIcon().pixmap(34, 34))
+        nav.addLayout(line(logo, label("OnCall", "brand"), None))
+        nav.addWidget(label("  CLASH   /   节点守护"))
+        nav.addSpacing(25)
+        self.sidebar = nav
+        self.nav = QButtonGroup(self)
+        for i, key in enumerate(("overview", "nodes", "sites", "settings")):
+            tab = button("  " + TITLES[i], lambda _, n=i: self.show_page(n))
+            tab.setCheckable(True)
+            tab.setIcon(symbol(key))
+            tab.setIconSize(QSize(19, 19))
+            self.nav.addButton(tab, i)
+            nav.addWidget(tab)
+        nav.addStretch()
+        self.service_state = label("  ●  正在读取", "online")
+        self.controller_state = label("   连接 Mihomo…")
+        self.controller_state.setWordWrap(True)
+        nav.addWidget(self.service_state)
+        nav.addWidget(self.controller_state)
+        nav.addSpacing(6)
+        nav.addWidget(button("刷新连接", self.refresh))
+        root.addWidget(rail)
+        body = QVBoxLayout()
+        body.setContentsMargins(23, 18, 23, 14)
+        body.setSpacing(14)
+        root.addLayout(body, 1)
+        self.heading = label(TITLES[0], "pageTitle")
+        self.groups = QComboBox()
+        self.groups.setMinimumWidth(150)
+        self.groups.setMaximumWidth(240)
+        self.groups.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.groups.setToolTip("选择策略组。保存新组后会加入监控列表。")
+        self.groups.currentIndexChanged.connect(self._change_group)
+        self.save_button = button("保存配置", self.save)
+        self.service_button = button("启动服务", self.toggle_service, "primary")
+        body.addLayout(line(self.heading, None, self.groups, self.save_button, self.service_button))
+        self.pages = QStackedWidget()
+        self._overview()
+        self._nodes()
+        self._sites()
+        self._settings()
+        self.show_page(0)
+        body.addWidget(self.pages, 1)
+        self.notice = label("正在连接本机 Mihomo…", "muted")
+        self.notice.setWordWrap(True)
+        self.notice.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.notice.setMaximumHeight(48)
+        self.cancel_button = button("取消检查", self.cancel_task)
+        self.cancel_button.hide()
+        body.addLayout(line(self.notice, None, self.cancel_button))
 
-        title = QLabel(APP_NAME)
-        title_font = QFont(self.font())
-        title_font.setPointSize(18)
-        title_font.setBold(True)
-        title.setFont(title_font)
-        root_layout.addWidget(title)
+    def _page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+        self.pages.addWidget(page)
+        return layout
 
-        settings = QFrame()
-        settings.setFrameShape(QFrame.StyledPanel)
-        settings_grid = QGridLayout(settings)
-        settings_grid.setContentsMargins(14, 10, 14, 10)
-        settings_grid.setHorizontalSpacing(10)
-        settings_grid.setColumnStretch(1, 1)
-        settings_grid.addWidget(QLabel("测试网址"), 0, 0)
-        self.url_entry = QLineEdit(", ".join(self.config_data.test_urls))
-        settings_grid.addWidget(self.url_entry, 0, 1, 1, 3)
-        settings_grid.addWidget(QLabel("间隔（秒）"), 1, 0)
-        self.interval_entry = QLineEdit(str(self.config_data.interval_seconds))
-        self.interval_entry.setFixedWidth(100)
-        settings_grid.addWidget(self.interval_entry, 1, 1)
-        settings_grid.addWidget(QLabel("失败阈值（默认 1）"), 1, 2)
-        self.threshold_entry = QLineEdit(str(self.config_data.failure_threshold))
-        self.threshold_entry.setFixedWidth(80)
-        settings_grid.addWidget(self.threshold_entry, 1, 3)
-        self.advanced_probe_check = QCheckBox("通过本机代理复核实际网页与跳转")
-        self.advanced_probe_check.setChecked(self.config_data.advanced_web_probe)
-        settings_grid.addWidget(self.advanced_probe_check, 2, 0, 1, 4)
-        root_layout.addWidget(settings)
+    def _overview(self):
+        layout = self._page()
+        block = card()
+        top = QVBoxLayout(block)
+        top.setContentsMargins(20, 14, 20, 16)
+        top.setSpacing(10)
+        self.mode = label("仅观察", "badge")
+        self.current = label("等待连接", "lead")
+        self.current.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.current.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.test_button = button("检查当前节点", self.check, "primary")
+        self.switch_button = button("立即切换", self.switch)
+        self.pause_button = button("暂停切换", self.toggle_pause)
+        top.addLayout(line(label("当前节点", "muted"), None, self.mode))
+        top.addWidget(self.current)
+        top.addLayout(line(self.test_button, self.switch_button, None, self.pause_button))
+        layout.addWidget(block)
+        self.stats = []
+        grid = QHBoxLayout()
+        grid.setSpacing(12)
+        for title in ("最大延迟", "已选候选", "目标网站", "最近检查"):
+            box = card()
+            stack = QVBoxLayout(box)
+            stack.setContentsMargins(15, 11, 12, 12)
+            stack.addWidget(label(title, "muted"))
+            value = label("—", "lead")
+            self.stats.append(value)
+            stack.addWidget(value)
+            grid.addWidget(box, 1)
+        layout.addLayout(grid)
+        history = card()
+        content = QVBoxLayout(history)
+        content.setContentsMargins(16, 12, 16, 12)
+        content.addLayout(line(label("最近活动", "section"), None, label("仅显示当前策略组", "muted")))
+        self.events = table(["时间", "结果", "节点", "说明"], [90, 123, 0, 0])
+        content.addWidget(self.events)
+        self.empty = label("暂无记录。可以先检查当前节点，确认可用后再启动服务。", "muted")
+        self.empty.setAlignment(Qt.AlignCenter)
+        content.addWidget(self.empty, 1)
+        layout.addWidget(history, 1)
 
-        controls = QHBoxLayout()
-        controls.addWidget(QLabel("待切换策略组"))
-        self.group_menu = QComboBox()
-        self.group_menu.addItem("正在读取…")
-        self.group_menu.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.group_menu.currentIndexChanged.connect(lambda _: self.refresh_candidates())
-        controls.addWidget(self.group_menu, 1)
-        self.refresh_button = QPushButton("刷新")
-        self.refresh_button.setFixedWidth(80)
-        self.refresh_button.clicked.connect(self.refresh_groups)
-        controls.addWidget(self.refresh_button)
-        root_layout.addLayout(controls)
+    def _nodes(self):
+        layout = self._page()
+        frame = card()
+        body = QVBoxLayout(frame)
+        body.setContentsMargins(16, 16, 16, 16)
+        body.setSpacing(12)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索节点名称")
+        self.provider = QComboBox()
+        self.provider.setMaximumWidth(195)
+        self.scan_button = button("全组测速", self.scan, "primary")
+        self.pick = button("全选 / 取消可见项", self.toggle_visible)
+        self.follow = QCheckBox("跟随整组")
+        self.follow.setToolTip("包括将来加入该组的新节点")
+        self.follow.toggled.connect(self._follow)
+        body.addLayout(line(self.search, self.provider, self.scan_button))
+        self.count = label("", "muted")
+        body.addLayout(line(self.follow, self.pick, None, self.count))
+        self.model = NodeModel()
+        self.filter = NodeFilter()
+        self.filter.setSourceModel(self.model)
+        self.filter.setSortRole(Qt.UserRole)
+        self.node_view = QTableView()
+        self.node_view.setModel(self.filter)
+        setup_table(self.node_view, [54, 0, 126, 106, 0])
+        self.node_view.setSortingEnabled(True)
+        self.node_view.sortByColumn(-1, Qt.AscendingOrder)
+        self.model.dataChanged.connect(self._selection_changed)
+        self.provider.currentIndexChanged.connect(self._filter)
+        self.search.textChanged.connect(self._filter)
+        body.addWidget(self.node_view, 1)
+        self.pick_node = button("切换到选中行", self.switch_selected)
+        body.addLayout(line(label("全组测速仅做初筛，不会改选节点。", "muted"), None, self.pick_node))
+        layout.addWidget(frame)
 
-        current_row = QHBoxLayout()
-        self.current_node_label = QLabel("当前使用节点：正在读取…")
-        self.current_node_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        current_row.addWidget(self.current_node_label, 1)
-        self.test_current_button = QPushButton("测试当前节点")
-        self.test_current_button.setFixedWidth(120)
-        self.test_current_button.clicked.connect(self.test_current_node)
-        current_row.addWidget(self.test_current_button)
-        self.switch_button = QPushButton("立即切换")
-        self.switch_button.setFixedWidth(100)
-        self.switch_button.clicked.connect(self.switch_now)
-        current_row.addWidget(self.switch_button)
-        root_layout.addLayout(current_row)
+    def _sites(self):
+        layout = self._page()
+        frame = card()
+        body = QVBoxLayout(frame)
+        body.setContentsMargins(16, 14, 16, 14)
+        self.preset = QComboBox()
+        self.preset.addItems(TARGETS)
+        self.preset.setMinimumWidth(156)
+        body.addLayout(line(label("测试网址", "section"), None, self.preset, button("添加目标", self.add_url)))
+        self.urls = QPlainTextEdit()
+        self.urls.setPlaceholderText("每行一个 HTTP 或 HTTPS 网址")
+        self.urls.setMaximumHeight(96)
+        self.urls.textChanged.connect(self._counts)
+        body.addWidget(self.urls)
+        self.web = QCheckBox("复核 HTTP 响应、网页跳转与站点规则")
+        body.addLayout(line(self.web, None, button("编辑规则", self.edit_rules)))
+        layout.addWidget(frame)
+        section = card()
+        checks = QVBoxLayout(section)
+        checks.setContentsMargins(16, 12, 16, 12)
+        self.diagnose_button = button("诊断网站", self.diagnose, "primary")
+        checks.addLayout(line(label("实际代理路径", "section"), None, self.diagnose_button))
+        self.sites = table(["目标", "结果", "经过的站点"], [0, 0, 0])
+        checks.addWidget(self.sites)
+        self.routes = label("单次诊断会经本机代理访问网站，并查看相关活动连接。", "muted")
+        self.routes.setWordWrap(True)
+        self.routes.setMaximumHeight(54)
+        checks.addWidget(self.routes)
+        layout.addWidget(section, 1)
 
-        candidate_row = QHBoxLayout()
-        self.candidate_summary_label = QLabel("候选节点（仅从当前运行配置抽取）")
-        self.candidate_summary_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        candidate_row.addWidget(self.candidate_summary_label, 1)
-        self.view_nodes_button = QPushButton("查看节点")
-        self.view_nodes_button.setFixedWidth(100)
-        self.view_nodes_button.clicked.connect(self.show_nodes_panel)
-        candidate_row.addWidget(self.view_nodes_button)
-        root_layout.addLayout(candidate_row)
-
-        footer = QFrame()
-        footer.setFrameShape(QFrame.StyledPanel)
-        footer_layout = QVBoxLayout(footer)
-        footer_layout.setContentsMargins(10, 10, 10, 10)
-        footer_buttons = QHBoxLayout()
-        self.save_button = QPushButton("保存配置")
-        self.save_button.clicked.connect(lambda: self.save_config())
-        footer_buttons.addWidget(self.save_button)
-        self.service_button = QPushButton("启动服务")
-        self.service_button.setStyleSheet("background-color: #16a34a; color: white;")
-        self.service_button.clicked.connect(self.toggle_service)
-        footer_buttons.addWidget(self.service_button)
-        self.status_label = QLabel("服务未运行")
-        self.status_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        footer_buttons.addWidget(self.status_label, 1)
-        footer_layout.addLayout(footer_buttons)
-        self.log_box = QPlainTextEdit()
-        self.log_box.setReadOnly(True)
-        self.log_box.setMinimumHeight(300)
-        self.log_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        footer_layout.addWidget(self.log_box, 1)
-        root_layout.addWidget(footer, 1)
-
-    def show_nodes_panel(self) -> None:
-        """显示候选节点弹出面板。"""
-        if self._nodes_window is not None:
-            self._nodes_window.show()
-            self._nodes_window.raise_()
-            self._nodes_window.activateWindow()
-            self._render_candidates()
-            return
-
-        window = QDialog(self)
-        window.setWindowTitle("候选节点")
-        window.resize(760, 650)
-        window.setMinimumSize(620, 420)
-        window.setModal(False)
-        layout = QVBoxLayout(window)
-        layout.setContentsMargins(12, 12, 12, 12)
-
-        filters = QHBoxLayout()
-        filters.addWidget(QLabel("订阅来源"))
-        self.provider_menu = QComboBox()
-        self.provider_menu.addItem("全部订阅")
-        self.provider_menu.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.provider_menu.currentTextChanged.connect(self._filter_provider)
-        filters.addWidget(self.provider_menu, 1)
-        self.select_all_button = QPushButton("全选/反选")
-        self.select_all_button.setFixedWidth(90)
-        self.select_all_button.clicked.connect(self.toggle_all)
-        filters.addWidget(self.select_all_button)
-        layout.addLayout(filters)
-
+    def _settings(self):
+        layout = self._page()
         scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.NoFrame)
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.StyledPanel)
-        self.nodes_frame = QWidget()
-        self.nodes_layout = QGridLayout(self.nodes_frame)
-        self.nodes_layout.setContentsMargins(10, 10, 10, 10)
-        self.nodes_layout.setColumnStretch(0, 1)
-        self.nodes_layout.setAlignment(Qt.AlignTop)
-        scroll.setWidget(self.nodes_frame)
-        layout.addWidget(scroll, 1)
+        frame = card()
+        body = QVBoxLayout(frame)
+        body.setContentsMargins(20, 18, 20, 18)
+        body.setSpacing(16)
+        self.observe = QCheckBox("仅观察，后台不会自动切换节点")
+        body.addWidget(label("自动切换", "section"))
+        body.addWidget(self.observe)
+        form = QGridLayout()
+        form.setHorizontalSpacing(15)
+        form.setVerticalSpacing(14)
+        self.interval = spin(5, 86400, " 秒")
+        self.threshold = spin(1, 20, " 次")
+        self.timeout = spin(500, 30000, " ms")
+        self.standby = spin(0, 32, " 个")
+        self.hold = spin(0, 1440, " 分钟")
+        for i, (title, widget) in enumerate([
+            ("检查间隔", self.interval), ("连续失败", self.threshold), ("请求超时", self.timeout),
+            ("备用池大小", self.standby), ("手动改选后暂停", self.hold),
+        ]):
+            form.addWidget(label(title, "muted"), i // 2, i % 2 * 2)
+            form.addWidget(widget, i // 2, i % 2 * 2 + 1)
+        body.addLayout(form)
+        hint = label("备用池越小，日常探测越少。设为 0 时仅在故障后寻找备用节点。", "muted")
+        hint.setWordWrap(True)
+        body.addWidget(hint)
+        body.addWidget(label("已配置的策略组", "section"))
+        self.profile_list = label("", "muted")
+        self.profile_list.setWordWrap(True)
+        body.addWidget(self.profile_list)
+        self.remove_button = button("移除当前组", self.remove_group, "danger")
+        body.addLayout(line(self.remove_button, None, button("控制接口", self.edit_controller)))
+        if sys.platform.startswith("linux"):
+            body.addWidget(button("取消用户级服务登录自启", self.disable_autostart))
+        body.addStretch()
+        scroll.setWidget(frame)
+        layout.addWidget(scroll)
 
-        panel_footer = QHBoxLayout()
-        self.test_button = QPushButton("立即测试")
-        self.test_button.clicked.connect(self.test_once)
-        panel_footer.addWidget(self.test_button)
-        hint = QLabel("测试不会切换当前节点")
-        hint.setStyleSheet(f"color: {GRAY_TEXT};")
-        panel_footer.addWidget(hint, 1)
-        layout.addLayout(panel_footer)
 
-        self._nodes_window = window
-        self._configure_provider_menu()
-        self._render_candidates()
-        window.show()
+    def show_page(self, index):
+        self.pages.setCurrentIndex(index)
+        self.nav.button(index).setChecked(True)
+        self.heading.setText(TITLES[index])
 
-    def _client(self) -> MihomoClient:
-        return MihomoClient(
-            ControllerSettings(
-                url=self.config_data.controller_url,
-                socket_path=self.config_data.controller_socket,
-                pipe_path=self.config_data.controller_pipe,
-            )
-        )
-
-    def _post(self, fn) -> None:
-        if self._closing:
+    def _tray(self):
+        self.tray = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
             return
-        self._bus.call.emit(fn)
+        self.tray = QSystemTrayIcon(self.windowIcon(), self)
+        menu = QMenu(self)
+        menu.addAction("显示控制台", self.restore)
+        menu.addAction("暂停或恢复当前组", self.toggle_pause)
+        menu.addAction("关闭控制台", self.close)
+        self.tray.setContextMenu(menu)
+        self.tray.setToolTip(APP_NAME)
+        self.tray.activated.connect(lambda reason: self.restore() if reason == QSystemTrayIcon.Trigger else None)
+        self.tray.show()
+        self.sidebar.addWidget(button("最小化到托盘", self.hide))
 
-    def _background(self, func, success=None, failure=None) -> None:
-        def worker() -> None:
-            try:
-                result = func()
-                if success:
-                    self._post(lambda: success(result))
-            except Exception as exc:
-                if failure:
-                    self._post(lambda error=exc: failure(error))
-                else:
-                    self._post(lambda error=exc: QMessageBox.critical(self, "操作失败", str(error)))
-        threading.Thread(target=worker, daemon=True).start()
+    def restore(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
-    def _set_current_node(self, current: str, text: str | None = None) -> None:
-        """更新当前节点名称，并刷新按节点过滤的日志。"""
-        self.current_node_name = current
-        label_text = text if text is not None else f"当前使用节点：{current or '未选择'}"
-        self.current_node_label.setText(label_text)
-        self._refresh_log_box()
-
-    def _configure_provider_menu(self, providers: list[str] | None = None) -> None:
-        if self.provider_menu is None:
-            return
-        values = providers or ["全部订阅"] + sorted(
-            {item["provider"] for item in self._all_candidates}
-        )
-        self.provider_menu.blockSignals(True)
-        self.provider_menu.clear()
-        self.provider_menu.addItems(values)
-        if self.provider_filter not in values:
-            self.provider_filter = "全部订阅"
-        self.provider_menu.setCurrentText(self.provider_filter)
-        self.provider_menu.blockSignals(False)
-
-    def _update_candidate_summary(self) -> None:
-        count = len(self._all_candidates)
-        self.candidate_summary_label.setText(
-            f"候选节点（{count} 个，仅从当前运行配置抽取）"
-        )
-
-    def refresh_groups(self) -> None:
-        self._groups_request_id += 1
-        request_id = self._groups_request_id
-        self.refresh_button.setEnabled(False)
-
-        def done(snapshot: tuple[dict, dict, str | None]) -> None:
-            if request_id != self._groups_request_id:
-                return
-            groups, proxies, route_group = snapshot
-            self._known_group_names = set(groups)
-            names = list(groups)
-            if not names:
-                names = ["没有 Selector 策略组"]
-                selected = names[0]
-            else:
-                if self.config_data.group in groups:
-                    selected = self.config_data.group
-                else:
-                    names.insert(0, "请选择有效策略组")
-                    selected = names[0]
-            self.group_menu.blockSignals(True)
-            self.group_menu.clear()
-            self.group_menu.addItems(names)
-            self.group_menu.setCurrentText(selected)
-            self.group_menu.blockSignals(False)
-            current = str(groups.get(selected, {}).get("now") or "")
-            self._set_current_node(current)
-            self.refresh_button.setEnabled(True)
-            self.refresh_candidates()
-
-        def failed(exc: Exception) -> None:
-            if request_id != self._groups_request_id:
-                return
-            self.refresh_button.setEnabled(True)
-            QMessageBox.critical(self, "刷新策略组失败", str(exc))
-
-        def load_groups() -> tuple[dict, dict, str | None]:
-            client = self._client()
-            proxies = client.proxies()
-            groups = {name: item for name, item in proxies.items() if item.get("type") == "Selector"}
-            return groups, proxies, None
-
-        self._background(load_groups, done, failed)
-
-    def refresh_candidates(self) -> None:
-        self._candidates_request_id += 1
-        request_id = self._candidates_request_id
-        self._capture_visible_selection()
-        group = self.group_menu.currentText()
-        self.node_test_results = {}
-        self.node_test_cache = {}
-        self._manual_log_entries = []
-        self._selection_anchor = None
-        if group in {"没有 Selector 策略组", "请选择有效策略组"}:
-            self._set_current_node("", "当前使用节点：没有可用策略组")
-            self._all_candidates = []
-            self.provider_filter = "全部订阅"
-            self._update_candidate_summary()
-            self._configure_provider_menu([self.provider_filter])
-            self._render_candidates()
-            return
-        self._set_current_node("", "当前使用节点：正在读取…")
-
-        def done(snapshot: tuple[str, list[dict[str, str]]]) -> None:
-            current, items = snapshot
-            if request_id != self._candidates_request_id or group != self.group_menu.currentText():
-                return
-            live_names = {item["name"] for item in items}
-            if not self.selected_candidates and not self.config_data.candidates:
-                # 新分组或订阅整体替换后没有任何可用勾选时，默认全选全部节点。
-                self.selected_candidates.update(live_names)
-            self._live_candidate_names = live_names
-            self._group_live_candidate_names[group] = set(live_names)
-            self._sync_group_selection_maps()
-            self._candidate_group = group
-            self._set_current_node(current)
-            self._all_candidates = items
-            providers = ["全部订阅"] + sorted({item["provider"] for item in items})
-            self._update_candidate_summary()
-            self._configure_provider_menu(providers)
-            self._render_candidates()
-
-        def failed(exc: Exception) -> None:
-            if request_id != self._candidates_request_id or group != self.group_menu.currentText():
-                return
-            self._set_current_node("", "当前使用节点：读取失败")
-            QMessageBox.critical(self, "刷新候选节点失败", str(exc))
-
-        self._background(lambda: self._client().selector_group_snapshot(group), done, failed)
-
-    def _sync_group_selection_maps(self) -> None:
-        """把全局勾选集合投影到各已读取策略组，供状态保持和调试使用。"""
-        self._group_selected_candidates = {
-            group: self.selected_candidates.intersection(names)
-            for group, names in self._group_live_candidate_names.items()
-        }
-
-    def _filter_provider(self, value: str) -> None:
-        self._capture_visible_selection()
-        self.provider_filter = value
-        self._render_candidates()
-
-    def _capture_visible_selection(self) -> None:
-        for name, box in self.candidate_vars.items():
-            if box.isChecked():
-                self.selected_candidates.add(name)
-            else:
-                self.selected_candidates.discard(name)
-        self._sync_group_selection_maps()
-
-    def _toggle_candidate(self, name: str, checked: bool) -> None:
-        shift = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
-        if shift and self._selection_anchor in self.candidate_vars:
-            start = self._visible_candidate_names.index(self._selection_anchor)
-            end = self._visible_candidate_names.index(name)
-            for candidate_name in self._visible_candidate_names[min(start, end):max(start, end) + 1]:
-                self.candidate_vars[candidate_name].setChecked(checked)
-        else:
-            self._selection_anchor = name
-        self._capture_visible_selection()
-
-    def _render_candidates(self) -> None:
-        if self.nodes_frame is None or self.nodes_layout is None:
-            return
-        for child in self.nodes_frame.findChildren(QWidget):
-            child.deleteLater()
-        self.candidate_vars = {}
-        self.node_status_labels = {}
-        self.node_name_widgets = {}
-        shown = [
-            item for item in self._all_candidates
-            if self.provider_filter == "全部订阅" or item["provider"] == self.provider_filter
-        ]
-        self._visible_candidate_names = [item["name"] for item in shown]
-        if self._selection_anchor not in self._visible_candidate_names:
-            self._selection_anchor = None
-        for row, item in enumerate(shown):
-            box = QCheckBox(item["name"])
-            box.setChecked(item["name"] in self.selected_candidates)
-            box.toggled.connect(lambda checked, name=item["name"]: self._toggle_candidate(name, checked))
-            self.nodes_layout.addWidget(box, row, 0)
-            self.candidate_vars[item["name"]] = box
-            self.node_name_widgets[item["name"]] = box
-            result = self.node_test_results.get(item["name"])
-            status_text, status_color = self._result_display(result)
-            if result:
-                box.setStyleSheet(f"color: {status_color};")
-            status = QLabel(status_text)
-            status.setStyleSheet(f"color: {status_color};")
-            status.setFixedWidth(72)
-            status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            self.nodes_layout.addWidget(status, row, 1)
-            self.node_status_labels[item["name"]] = status
-            provider = QLabel(item["provider"])
-            provider.setStyleSheet(f"color: {GRAY_TEXT};")
-            self.nodes_layout.addWidget(provider, row, 2)
+    def notify(self, text, *, error=False):
+        self.notice.setStyleSheet(f"color: {BAD if error else ACCENT};")
+        self.notice.setText(text.splitlines()[0][:170] if text else "")
+        self.notice.setToolTip(text)
 
     @staticmethod
-    def _result_display(result: dict[str, object] | None) -> tuple[str, str]:
-        if result and result.get("status") == "testing":
-            return "测试中", "#d97706"
-        if result and result.get("status") == "ok":
-            return f"{result['delay']} ms", "#16a34a"
-        if result:
-            return "失败", "#dc2626"
-        return "", GRAY_TEXT
+    def _revision():
+        if CONFIG_PATH.exists():
+            info = CONFIG_PATH.stat()
+            return info.st_mtime_ns, info.st_size, info.st_ino
+        return None
 
-    def toggle_all(self) -> None:
-        target = not all(box.isChecked() for box in self.candidate_vars.values())
-        for box in self.candidate_vars.values():
-            box.setChecked(target)
-        self._selection_anchor = None
-        self._capture_visible_selection()
+    def _set_groups(self):
+        names = list(dict.fromkeys([*self.profiles, *(g for g, p in self.graph.items() if p.get("type") == "Selector")]))
+        chosen = self.active or next(iter(self.profiles), "")
+        self.groups.blockSignals(True)
+        self.groups.clear()
+        self.groups.addItem("选择策略组…", "")
+        for group in names:
+            self.groups.addItem(("●  " if group in self.profiles else "") + group, group)
+        self.groups.setCurrentIndex(max(0, self.groups.findData(chosen)))
+        self.groups.blockSignals(False)
+        if not hasattr(self, "draft") or chosen != self.active:
+            self._load(chosen)
 
-    def _collect_config(self) -> MonitorConfig:
-        try:
-            interval = int(self.interval_entry.text())
-            threshold = int(self.threshold_entry.text())
-            if interval < 5 or threshold < 1:
-                raise ValueError
-        except ValueError:
-            raise ValueError("间隔至少为 5 秒，失败阈值至少为 1")
-        test_urls = [item.strip() for item in self.url_entry.text().split(",") if item.strip()]
-        if not test_urls or any(not item.startswith(("http://", "https://")) for item in test_urls):
-            raise ValueError("测试网址必须以 http:// 或 https:// 开头，多个网址用英文逗号分隔")
-        self._capture_visible_selection()
-        selected = [item["name"] for item in self._all_candidates if item["name"] in self.selected_candidates]
-        if self.group_menu.currentText() not in self._known_group_names or not self._all_candidates:
-            raise ValueError("请先选择有效策略组并等待节点加载")
-        if not selected:
-            raise ValueError("请至少选择一个候选节点")
-        config = copy.deepcopy(self.config_data)
-        config.test_urls = list(dict.fromkeys(test_urls))
-        config.interval_seconds = interval
-        config.failure_threshold = threshold
-        config.advanced_web_probe = self.advanced_probe_check.isChecked()
-        config.group = self.group_menu.currentText()
-        config.candidates = selected
-        return config
-
-    def save_config(self, notify: bool = True) -> MonitorConfig:
-        self.config_data = self._collect_config()
-        self.config_data.save()
-        if notify:
-            count = len(self.config_data.candidates)
-            QMessageBox.information(
-                self,
-                "已保存",
-                f"已保存 {count} 个候选节点"
-                if count
-                else "未勾选候选节点，将在策略组全部节点中探测轮换",
-            )
-        return self.config_data
-
-    def _set_manual_buttons(self, enabled: bool) -> None:
-        for button in (
-            self.group_menu,
-            self.refresh_button,
-            self.test_current_button,
-            self.switch_button,
-            self.view_nodes_button,
-            self.test_button,
-        ):
-            if button is not None:
-                button.setEnabled(enabled)
-
-    def _finish_manual_task(self) -> None:
-        self._manual_task_running = False
-        unfinished = [
-            name for name, result in self.node_test_results.items()
-            if result.get("status") == "testing"
-        ]
-        for name in unfinished:
-            self.node_test_results.pop(name, None)
-        if unfinished:
-            self._render_candidates()
-        self._set_manual_buttons(True)
-        if self.test_button is not None:
-            self.test_button.setText("立即测试")
-        self.test_current_button.setText("测试当前节点")
-        self.switch_button.setText("立即切换")
-
-    def _next_manual_round(self) -> int:
-        self._manual_round_id += 1
-        return self._manual_round_id
-
-    def _apply_node_result(self, name: str, result: dict[str, object]) -> None:
-        self.node_test_results[name] = result
-        status_text, status_color = self._result_display(result)
-        label = self.node_status_labels.get(name)
-        box = self.node_name_widgets.get(name)
-        if label:
-            label.setText(status_text)
-            label.setStyleSheet(f"color: {status_color};")
-        if box:
-            box.setStyleSheet(f"color: {status_color};")
-
-    def _append_manual_log(self, node: str, message: str) -> None:
-        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        self._manual_log_entries.append((node, f"{timestamp} [INFO] {message}"))
-        self._manual_log_entries = self._manual_log_entries[-100:]
-        self._refresh_log_box()
-
-    def _refresh_log_box(self) -> None:
-        lines = []
-        if LOG_PATH.exists():
-            try:
-                lines = LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                lines = []
-        filtered = filter_current_node_logs(lines, self.current_node_name)
-        filtered.extend(
-            line for node, line in self._manual_log_entries if node == self.current_node_name
-        )
-        text = "\n".join(filtered[-40:])
-        if text == self._last_log_text:
+    def _change_group(self):
+        name = self.groups.currentData() or ""
+        if name == self.active:
             return
-        self._last_log_text = text
-        self.log_box.setPlainText(text)
-
-    def test_once(self) -> None:
-        if self._manual_task_running:
+        if not self.discard():
+            self.groups.blockSignals(True)
+            self.groups.setCurrentIndex(self.groups.findData(self.active))
+            self.groups.blockSignals(False)
             return
-        try:
-            config = self._collect_config()
-        except Exception as exc:
-            QMessageBox.critical(self, "配置错误", str(exc))
-            return
-        candidates = list(self._all_candidates)
-        if not candidates:
-            QMessageBox.warning(self, "没有节点", "当前策略组没有可测试的真实节点")
-            return
-        self._manual_task_running = True
-        self._set_manual_buttons(False)
-        self.test_button.setText(f"测试中 0/{len(candidates)}")
-        for item in candidates:
-            self.node_test_results[item["name"]] = {"status": "testing"}
-        self._render_candidates()
+        self._load(name)
+        self.notify("保存后将新增此组，其他组继续运行。" if name and name not in self.profiles else "已切换视图")
 
-        completed = 0
-        round_id = self._next_manual_round()
+    def _load(self, name):
+        self.active = name
+        self.draft = self.profiles.get(name, replace(
+            MonitorConfig(group=name, observe_only=True), controller_url=self.base.controller_url,
+            controller_socket=self.base.controller_socket, controller_pipe=self.base.controller_pipe,
+        ))
+        self.local_events.clear()
+        self.stamp = None
+        cfg = self.draft
+        self.rules = cfg.site_rules
+        self.urls.setPlainText("\n".join(cfg.test_urls))
+        self.web.setChecked(cfg.advanced_web_probe)
+        self.observe.setChecked(cfg.observe_only)
+        self.interval.setValue(cfg.interval_seconds)
+        self.timeout.setValue(cfg.timeout_ms)
+        self.threshold.setValue(cfg.failure_threshold)
+        self.standby.setValue(cfg.standby_count)
+        self.hold.setValue(cfg.manual_hold_minutes)
+        self.search.clear()
+        self.sites.setRowCount(0)
+        self.routes.setText("单次诊断会经本机代理访问网站，并查看相关活动连接。")
+        self._update_nodes(reset=True)
+        self._show_record(status(name) if name else {})
+        self._mode()
 
-        def report(name, result):
-            nonlocal completed
-            if result.get("final", True):
-                completed += 1
-            current_count = completed
-
-            if result.get("final", True):
-                cache_node_result(self.node_test_cache, name, result, round_id)
-
-            def update():
-                self._apply_node_result(name, result)
-                if self.test_button is not None:
-                    self.test_button.setText(f"测试中 {current_count}/{len(candidates)}")
-            self._post(update)
-
-        def worker():
-            try:
-                results = test_group_candidates(self._client(), config, candidates, report)
-                success_count = sum(item["status"] == "ok" for item in results.values())
-                self._post(lambda: QMessageBox.information(
-                    self, "测试完成", f"成功 {success_count} 个，失败 {len(results) - success_count} 个"
-                ))
-            except Exception as exc:
-                error_text = str(exc)
-                self._post(lambda: QMessageBox.critical(self, "测试失败", error_text))
-            finally:
-                self._post(self._finish_manual_task)
-        threading.Thread(target=worker, daemon=True).start()
-
-    def test_current_node(self) -> None:
-        if self._manual_task_running:
-            return
-        try:
-            config = self._collect_config()
-        except Exception as exc:
-            QMessageBox.critical(self, "配置错误", str(exc))
-            return
-
-        self._manual_task_running = True
-        self._set_manual_buttons(False)
-        self.test_current_button.setText("测试中…")
-        round_id = self._next_manual_round()
-
-        def worker():
-            try:
-                client = self._client()
-                groups = client.selector_groups()
-                proxies = client.proxies()
-                runtime_group = resolve_runtime_group(config, groups, proxies)
-                current, _ = client.selector_group_snapshot(runtime_group, proxies=proxies)
-                if not current:
-                    raise ValueError("当前策略组没有选中节点")
-                config.group = runtime_group
-                result = probe_nodes_delays(client, config, [current])[current]
-                if result["status"] == "ok":
-                    try:
-                        require_success(check_websites(client, config))
-                    except MihomoError as exc:
-                        result.update(status="failed", error=str(exc))
-                result["final"] = True
-                cache_node_result(self.node_test_cache, current, result, round_id)
-
-                def done():
-                    if runtime_group == self.group_menu.currentText():
-                        self._set_current_node(current)
-                    self._apply_node_result(current, result)
-                    if result["status"] == "ok":
-                        self._append_manual_log(
-                            current,
-                            f"手动测试节点可用：{current}，最大延迟 {result['delay']} ms，明细={result['delays']}",
-                        )
-                        QMessageBox.information(self, "测试完成", f"当前节点可用，最大延迟 {result['delay']} ms")
-                    else:
-                        error = result.get("error", "未知错误")
-                        self._append_manual_log(current, f"手动测试节点不可用：{current}（{error}）")
-                        QMessageBox.warning(self, "测试完成", f"当前节点不可用：{error}")
-
-                self._post(done)
-            except Exception as exc:
-                error_text = str(exc)
-                self._post(lambda: QMessageBox.critical(self, "测试失败", error_text))
-            finally:
-                self._post(self._finish_manual_task)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def switch_now(self) -> None:
-        if self._manual_task_running:
-            return
-        try:
-            config = self._collect_config()
-        except Exception as exc:
-            QMessageBox.critical(self, "配置错误", str(exc))
-            return
-        available_names = [item["name"] for item in self._all_candidates]
-        candidate_names = [
-            name for name in config.candidates if name in set(available_names)
-        ] or available_names
-        if not candidate_names:
-            QMessageBox.warning(self, "没有候选节点", "当前策略组没有可测试的真实节点")
-            return
-
-        self._manual_task_running = True
-        self._set_manual_buttons(False)
-        self.switch_button.setText("切换中…")
-        for name in candidate_names:
-            self.node_test_results[name] = {"status": "testing"}
-        self._render_candidates()
-
-        def worker():
-            selected_result = None
-            try:
-                client = self._client()
-                proxies = client.proxies()
-                groups = {name: item for name, item in proxies.items() if item.get("type") == "Selector"}
-                runtime_group = resolve_runtime_group(config, groups, proxies)
-                config.group = runtime_group
-                current, _ = client.selector_group_snapshot(runtime_group, proxies=proxies)
-                if not current:
-                    raise ValueError("当前策略组没有选中节点")
-                config.candidates = candidate_names
-                round_id = self._next_manual_round()
-
-                def report(name, result):
-                    nonlocal selected_result
-                    result = dict(result)
-                    cache_node_result(self.node_test_cache, name, result, round_id)
-                    self._post(lambda node=name, item=result: self._apply_node_result(node, item))
-                    if result.get("status") == "ok" and selected_result is None:
-                        switched = switch_to_best_verified_candidate(
-                            client,
-                            config,
-                            current,
-                            self.node_test_cache,
-                            round_id, initial=proxies, can_write=lambda: not self._closing,
-                        )
-                        if switched:
-                            selected_result = switched
-                            self._post(lambda item=switched: self._handle_manual_switch(
-                                config.group, current, item
-                            ))
-
-                results = probe_nodes_delays(client, config, candidate_names, report)
-                if selected_result is None:
-                    self._post(lambda: QMessageBox.warning(
-                        self,
-                        "切换失败",
-                        "当前没有可用的候选节点，保持当前节点不变",
-                    ))
-            except Exception as exc:
-                error_text = str(exc)
-                self._post(lambda: QMessageBox.critical(self, "切换失败", error_text))
-            finally:
-                self._post(self._finish_manual_task)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _handle_manual_switch(self, group: str, previous: str, result: dict[str, object]) -> None:
-        selected = str(result["selected"])
-        if self.group_menu.currentText() == group:
-            self._set_current_node(selected)
-        self._apply_node_result(selected, {"status": "ok", "delay": result["delay"]})
-        self._append_manual_log(
-            selected,
-            f"手动切换节点：{previous} -> {selected}（{result['delay']} ms，{result['cache_source']}缓存）",
-        )
-        self.switch_button.setText("已切换")
-
-    def _is_running(self) -> bool:
-        return self.service_manager.is_running()
-
-    def toggle_service(self) -> None:
-        if self._is_running():
-            self.stop_service()
-            return
-        try:
-            self.save_config(notify=False)
-        except Exception as exc:
-            QMessageBox.critical(self, "配置错误", str(exc))
-            return
-        try:
-            self.process = self.service_manager.start()
-        except ServiceManagerError as exc:
-            QMessageBox.critical(self, "启动服务失败", str(exc))
-            return
-        self._schedule_status_refresh(500)
-
-    def stop_service(self) -> None:
-        # 监控进程要等本轮探测收尾才退出，同步停止会冻住界面。
-        self.service_button.setEnabled(False)
-
-        def worker() -> None:
-            try:
-                self.service_manager.stop()
-            except ServiceManagerError as exc:
-                self._post(lambda error=exc: self._finish_stop(error))
-            else:
-                self._post(lambda: self._finish_stop(None))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _finish_stop(self, exc: Exception | None) -> None:
-        self.service_button.setEnabled(True)
-        if exc is not None:
-            QMessageBox.critical(self, "停止服务失败", str(exc))
-            return
-        self.process = None
-        self.refresh_status()
-
-    def _refresh_current_node(self) -> None:
-        group = self.group_menu.currentText()
-        if self._current_node_refreshing or group in {"", "正在读取…", "没有 Selector 策略组"}:
-            return
-        self._current_node_refreshing = True
-
-        def done(snapshot: tuple[set[str], str | None, set[str] | None]) -> None:
-            self._current_node_refreshing = False
-            if self._closing or self._manual_task_running:
-                return
-            group_names, current, live_names = snapshot
-            if group_names != self._known_group_names or current is None:
-                # 订阅切换导致策略组增删或当前组消失时，重新解析待切换组。
-                self.refresh_groups()
-                return
-            if (
-                live_names is not None
-                and group == self._candidate_group
-                and live_names != self._live_candidate_names
-            ):
-                # 组名不变但订阅节点整体替换时，自动刷新候选列表。
-                self.refresh_candidates()
-                return
-            if group == self.group_menu.currentText():
-                self._set_current_node(current)
-
-        def failed(_exc: Exception) -> None:
-            self._current_node_refreshing = False
-            if group == self.group_menu.currentText():
-                self._set_current_node("", "当前使用节点：无法读取")
-
-        def read_current() -> tuple[set[str], str | None, set[str] | None]:
-            client = self._client()
-            proxies = client.proxies()
-            group_names = {
-                name for name, item in proxies.items() if item.get("type") == "Selector"
-            }
-            if group not in proxies:
-                return group_names, None, None
-            current, live = client.selector_group_snapshot(group, proxies=proxies)
-            return group_names, current, {item["name"] for item in live}
-
-        self._background(read_current, done, failed)
-
-    def refresh_status(self) -> None:
-        running = self._is_running()
-        if running:
-            self.service_button.setText("停止服务")
-            self.service_button.setStyleSheet("background-color: #dc2626; color: white;")
+    def _update_nodes(self, reset=False):
+        name = self.active
+        if name and self.graph.get(name, {}).get("type") == "Selector":
+            current, nodes = MihomoClient.parse_selector(self.graph, name)
         else:
-            self.service_button.setText("启动服务")
-            self.service_button.setStyleSheet("background-color: #16a34a; color: white;")
-        self.status_label.setText("服务运行中" if running else "服务未运行")
-        self._refresh_current_node()
-        self._refresh_log_box()
-        self._schedule_status_refresh()
+            current, nodes = "", []
+        self.current.setText(current or ("策略组未连接" if name else "请选择要监控的策略组"))
+        self.current.setToolTip(self.current.text())
+        if reset or nodes != self.model.nodes:
+            selected = self.draft.candidates if reset else self.model.selected
+            follow = not self.draft.candidates if reset else self.model.follow
+            self.model.load(nodes, selected, follow, current)
+            self.follow.setChecked(follow)
+            self.pick.setEnabled(not follow)
+            self.provider.clear()
+            self.provider.addItem("全部订阅", "")
+            for provider in sorted({n["provider"] for n in nodes}):
+                self.provider.addItem(provider, provider)
+            self._counts()
+        elif self.model.current != current:
+            self.model.current = current
+            self.model.results.clear()
+            self.model.layoutChanged.emit()
+        self._buttons()
 
-    def _schedule_status_refresh(self, delay_ms: int = 3000) -> None:
-        """确保状态刷新始终只有一个待执行的定时回调。"""
-        self._status_timer.stop()
-        self._status_timer.start(delay_ms)
+    def _filter(self):
+        self.filter.query = self.search.text().strip().casefold()
+        self.filter.provider = self.provider.currentData() or ""
+        self.filter.invalidate()
+        self._counts()
 
-    def _run_status_refresh(self) -> None:
-        self.refresh_status()
+    def _follow(self, enabled):
+        if self.model.follow and not enabled and not self.model.selected:
+            self.model.selected = set(self.model.indexes)
+        self.model.follow = enabled
+        self.model.layoutChanged.emit()
+        self.pick.setEnabled(not enabled)
+        self._counts()
 
-    def closeEvent(self, event: QCloseEvent) -> None:
-        self._closing = True
-        self._status_timer.stop()
+    def toggle_visible(self):
+        shown = {self.model.nodes[self.filter.mapToSource(self.filter.index(i, 0)).row()]["name"]
+                 for i in range(self.filter.rowCount())}
+        if shown <= self.model.selected:
+            self.model.selected -= shown
+        else:
+            self.model.selected |= shown
+        self.model.layoutChanged.emit()
+        self._counts()
+
+    def _targets(self):
+        return list(dict.fromkeys(v.strip() for v in self.urls.toPlainText().splitlines() if v.strip()))
+
+    def _selection_changed(self, first, last, roles):
+        if first.column() == 0:
+            self._counts()
+
+    def _counts(self, *_):
+        total = len(self.model.nodes)
+        selected = total if self.model.follow else len(self.model.selected & self.model.indexes.keys())
+        stale = 0 if self.model.follow else len(self.model.selected - self.model.indexes.keys())
+        self.stats[1].setText(f"{selected} / {total}")
+        self.stats[2].setText(str(len(self._targets())))
+        self.count.setText(f"已选 {selected} / {total}" + (f"  ·  {stale} 个已离线" if stale else ""))
+        self.count.setToolTip("、".join(sorted(self.model.selected - self.model.indexes.keys())))
+
+    def _mode(self):
+        until = paused_until(self.active) if self.active else 0
+        self.pause_button.setText("恢复切换" if until else "暂停切换")
+        self.mode.setText("暂停至 " + clock(until) if until else
+                          "未加入监控" if self.active not in self.profiles else
+                          "仅观察" if self.draft.observe_only else "自动切换")
+        self.profile_list.setText("  ·  ".join(self.profiles) or "尚未配置。选择策略组并保存即可加入监控。")
+        self.remove_button.setEnabled(self.active in self.profiles and len(self.profiles) > 1)
+
+    def _collect(self):
+        if not self.active:
+            raise ValueError("请先选择策略组")
+        if not self.model.follow and not self.model.selected:
+            raise ValueError("请至少勾选一个节点，或启用跟随整组")
+        candidates = [] if self.model.follow else sorted(self.model.selected)
+        cfg = replace(self.draft, group=self.active, candidates=candidates, test_urls=self._targets(),
+                      observe_only=self.observe.isChecked(), advanced_web_probe=self.web.isChecked(),
+                      timeout_ms=self.timeout.value(), interval_seconds=self.interval.value(),
+                      standby_count=self.standby.value(), failure_threshold=self.threshold.value(),
+                      manual_hold_minutes=self.hold.value(), site_rules=self.rules)
+        cfg.validate()
+        return cfg
+
+    def discard(self):
+        if not self.active:
+            return True
+        try:
+            if self._collect() == replace(self.draft, candidates=sorted(self.draft.candidates)):
+                return True
+        except ValueError:
+            pass
+        return QMessageBox.question(self, "尚未保存", "放弃对当前组的修改？",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+
+    def _persist(self, profiles):
+        if self.config_error:
+            raise ValueError(self.config_error)
+        if self.saved_revision != self._revision():
+            raise ValueError("配置文件已被其他程序修改，请重新打开控制台后再保存")
+        cfg = MonitorConfig.combine(list(profiles.values()))
+        cfg.save()
+        self.saved_revision = self._revision()
+        self.profiles = profiles
+        self.base = cfg
+
+    def save(self):
+        try:
+            cfg = self._collect()
+            if not cfg.observe_only and cfg.group not in self.graph:
+                raise ValueError("策略组尚未连接，暂不能启用自动切换")
+            self._persist({**self.profiles, self.active: cfg})
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.notify(str(exc), error=True)
+            return False
+        self.draft = cfg
+        self._set_groups()
+        self._mode()
+        self.notify("已保存 · " + ("仅观察，不会自动切换" if cfg.observe_only else "自动切换已启用"))
+        return True
+
+    def remove_group(self):
+        if len(self.profiles) < 2 or self.active not in self.profiles:
+            return
+        if QMessageBox.question(self, "移除监控", f"停止监控 {self.active} 并移除它的配置？") != QMessageBox.Yes:
+            return
+        try:
+            self._persist({key: cfg for key, cfg in self.profiles.items() if key != self.active})
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.notify(str(exc), error=True)
+            return
+        self.active = ""
+        self._set_groups()
+        self.notify("已从监控列表移除")
+
+    def add_url(self):
+        url = TARGETS[self.preset.currentText()]
+        if url not in self._targets():
+            self.urls.appendPlainText(url)
+
+    def edit_rules(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("当前组的站点规则")
+        dialog.resize(580, 410)
+        layout = QVBoxLayout(dialog)
+        guide = label('按主机名覆盖内置规则。留空对象 {} 表示使用预设。\n示例  {"example.org": {"login_paths": ["/signin"], "expected": [200]}}', "muted")
+        guide.setWordWrap(True)
+        layout.addWidget(guide)
+        editor = QPlainTextEdit(json.dumps(self.rules, ensure_ascii=False, indent=2))
+        layout.addWidget(editor)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        while dialog.exec():
+            try:
+                rules = json.loads(editor.toPlainText())
+                replace(self.draft, group=self.active or "预览", site_rules=rules).validate()
+            except (ValueError, TypeError) as exc:
+                QMessageBox.warning(self, "规则格式错误", str(exc))
+                continue
+            self.rules = rules
+            self.notify("规则已更新，请保存配置")
+            break
+
+    def edit_controller(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("本机控制接口")
+        form = QFormLayout(dialog)
+        dialog.setMinimumWidth(470)
+        form.addRow(label("所有组共用一个接口。全部留空时自动发现。", "muted"))
+        fields = {}
+        for key, title in [("controller_url", "本机 HTTP"), ("controller_pipe", "Windows 管道"),
+                           ("controller_socket", "Unix Socket")]:
+            edit = QLineEdit(getattr(self.base, key))
+            fields[key] = edit
+            form.addRow(title, edit)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec():
+            values = {key: edit.text().strip() for key, edit in fields.items()}
+            if sum(bool(v) for v in values.values()) > 1:
+                self.notify("只能填写一个控制接口", error=True)
+                return
+            self.base = replace(self.base, **values)
+            self.profiles = {name: replace(cfg, **values) for name, cfg in self.profiles.items()}
+            self.draft = replace(self.draft, **values)
+            self.graph = {}
+            self._update_nodes()
+            self.refresh()
+            self.notify("正在重新连接，确认后请保存配置")
+
+
+    def _buttons(self):
+        active = bool(self.active and self.active in self.graph)
+        self.test_button.setEnabled(active)
+        self.scan_button.setEnabled(active and bool(self.model.nodes))
+        self.switch_button.setEnabled(active and bool(self.model.nodes))
+        self.pick_node.setEnabled(active)
+        self.pause_button.setEnabled(self.active in self.profiles)
+        self.save_button.setEnabled(bool(self.active))
+        self.service_button.setEnabled(self.running or bool(self.active))
+        self.service_button.setText("停止服务" if self.running else "启动服务")
+        self.service_state.setText("  ●  服务运行中" if self.running else "  ○  服务已停止")
+        self.service_state.setStyleSheet("color: #81E5CB;" if self.running else "color: #C5D6E7;")
+
+    def _show_checks(self, checks):
+        rows(self.sites, [(host, info["message"], " → ".join(info["hops"]) or "—")
+                          for host, info in checks.items()])
+
+    def _show_record(self, record):
+        history = sorted([*self.local_events, *record.get("history", [])], key=lambda r: r["time"], reverse=True)
+        latest = history[0] if history else {}
+        self.stats[0].setText(f"{latest['delay']} ms" if latest.get("delay") else "—")
+        self.stats[3].setText(clock(latest.get("time")))
+        self.events.setVisible(bool(history))
+        self.empty.setVisible(not history)
+        rows(self.events, [
+            (clock(item["time"]), EVENTS.get(item["status"], item["status"]), item.get("current", "—"),
+             item.get("error") or ("→ " + item["selected"] if item.get("selected") else
+                                   f"{item['delay']} ms" if item.get("delay") else "—"))
+            for item in history[:50]
+        ])
+        if record.get("checks") and latest.get("time") == record.get("time"):
+            self._show_checks(record["checks"])
+        self.stamp = record.get("time")
+
+    def _event(self, result):
+        self.local_events.insert(0, {**result, "time": time.time()})
+        del self.local_events[20:]
+        self._show_record(status(self.active))
+        if "checks" in result:
+            self._show_checks(result["checks"])
+
+    def post(self, callback):
+        if not self.closed.is_set():
+            self.bus.call.emit(callback)
+
+    def background(self, task, done, fail):
+        def worker():
+            try:
+                result = task()
+            except Exception as exc:
+                self.post(lambda error=str(exc): fail(error))
+            else:
+                self.post(lambda: done(result))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refresh(self):
+        if self.busy or self.refreshing:
+            return
+        self.refreshing = True
+        cfg = self.base
+        active = self.active
+        self._mode()
+
+        def read():
+            running = self.manager.is_running()
+            record = status(active) if active else {}
+            try:
+                graph = client_for(cfg).proxies()
+            except Exception as exc:
+                return running, record, {}, str(exc)
+            return running, record, graph, ""
+
+        def done(data):
+            self.refreshing = False
+            if self.busy or cfg is not self.base:
+                return
+            running, record, graph, error = data
+            self.running = running
+            first = not self.graph
+            self.graph = graph
+            self.controller_state.setText("   Mihomo 已连接" if graph else "   Mihomo 未连接")
+            if list(self.groups.itemData(i) for i in range(1, self.groups.count())) != list(
+                    dict.fromkeys([*self.profiles, *(g for g, p in graph.items() if p.get("type") == "Selector")])):
+                self._set_groups()
+            self._update_nodes()
+            if active == self.active and record.get("time") != self.stamp:
+                self._show_record(record)
+            if self.config_error or error:
+                self.notify(self.config_error or error, error=True)
+            elif not self.active:
+                self.notify("先选择右上角的策略组，再检查当前节点。新组默认仅观察。")
+            elif self.active not in graph:
+                self.notify("策略组已从订阅中移除，请核对配置", error=True)
+            elif first:
+                self.notify("已连接本机 Mihomo")
+
+        def failed(message):
+            self.refreshing = False
+            self.notify(message, error=True)
+        self.background(read, done, failed)
+
+    def cancel_task(self):
+        self.cancel.set()
+        self.notify("已请求取消，正在等待在途请求结束")
+
+    def task(self, text, worker, success, *, cancellable=True):
+        if self.busy:
+            return
+        self.busy = True
+        self.cancel = threading.Event()
+        self.notify(text)
+        for widget in (self.pages, self.groups, self.save_button, self.service_button):
+            widget.setEnabled(False)
+        self.cancel_button.setVisible(cancellable)
+
+        def finish():
+            self.busy = False
+            self.cancel_button.hide()
+            for widget in (self.pages, self.groups, self.save_button, self.service_button):
+                widget.setEnabled(True)
+            self._buttons()
+            QTimer.singleShot(300, self.refresh)
+
+        def done(result):
+            finish()
+            if self.cancel.is_set():
+                self.notify("操作已取消，请核对当前节点")
+                return
+            success(result)
+
+        def failed(message):
+            finish()
+            self.notify(message, error=True)
+            if self.active:
+                self._event({"status": "error", "error": message, "current": self.current.text()})
+        self.background(worker, done, failed)
+
+    def config_for_task(self):
+        try:
+            return self._collect()
+        except ValueError as exc:
+            self.notify(str(exc), error=True)
+
+    def check(self):
+        cfg = self.config_for_task()
+        if not cfg:
+            return
+
+        def done(result):
+            self._event(result)
+            if result.get("status") == "ok":
+                self.notify(f"当前节点通过检查，最大延迟 {result['delay']} ms")
+            else:
+                self.notify(result.get("error") or "当前没有可检查的节点", error=True)
+        self.task("正在检查当前节点…", lambda: Monitor(cfg, self.cancel).check_once(False), done)
+
+    def diagnose(self):
+        cfg = self.config_for_task()
+        if not cfg:
+            return
+
+        def done(result):
+            self._show_checks(result["checks"])
+            lines = [f"{item['host']} · {item['rule']} · " + " / ".join(item["chains"])
+                     for item in result["connections"]]
+            detail = "\n".join([*lines, result.get("note", "")]).strip()
+            self.routes.setText(detail)
+            self.routes.setToolTip(detail)
+            self.notify(f"Mihomo {result['version']}  ·  代理端口 {result['port']}  ·  诊断完成")
+        self.task("正在检查响应与活动连接…", lambda: diagnose(client_for(cfg), cfg), done)
+
+    def scan(self):
+        cfg = self.config_for_task()
+        if not cfg:
+            return
+        names = list(self.model.indexes)
+        self.model.results.clear()
+        self.model.layoutChanged.emit()
+
+        def worker():
+            index = 0
+
+            def report(name, result):
+                nonlocal index
+                index += 1
+                self.post(lambda i=index: self.notify(f"正在测速  {i} / {len(names)}"))
+                self.post(lambda: self.model.update_result(name, result))
+            return probe_nodes_delays(client_for(cfg), cfg, names, report, self.cancel)
+
+        def done(data):
+            count = sum(r["status"] == "ok" for r in data.values())
+            self.notify(f"测速完成 · {count} 个通过，{len(data) - count} 个未通过")
+        self.task("正在测速…", worker, done)
+
+    def switch_selected(self):
+        selected = self.node_view.currentIndex()
+        if not selected.isValid():
+            self.notify("请先选中一行", error=True)
+            return
+        self.switch(target=self.model.nodes[self.filter.mapToSource(selected).row()]["name"])
+
+    def switch(self, checked=False, *, target=None):
+        cfg = self.config_for_task()
+        if not cfg:
+            return
+        current = self.model.current
+        names = [name for name in self.model.indexes if name != current and (
+            not cfg.candidates or name in cfg.candidates)]
+        if target:
+            names = [target] if target in names else []
+        if not names:
+            self.notify("没有可切换的其他节点，请先检查候选勾选状态", error=True)
+            return
+        action = f"切换到 {target}" if target else "从候选中选择第一个通过复核的节点"
+        if QMessageBox.question(self, "确认手动切换",
+                                f"将对 {cfg.group} {action}。手动操作也会在仅观察或暂停时生效，继续？",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+
+        def worker():
+            client = client_for(cfg)
+            initial = client.proxies()
+            now, _ = client.selector_group_snapshot(cfg.group, proxies=initial)
+            if now != current:
+                raise ValueError("当前选择已变化，请刷新")
+            selected = None
+            attempts = 0
+
+            def report(name, item):
+                nonlocal selected, attempts
+                if item["status"] != "ok":
+                    return False
+                cache = {}
+                cache_node_result(cache, name, item, 1)
+                selected = switch_to_best_verified_candidate(
+                    client, replace(cfg, candidates=[name]), current, cache, 1, initial=initial,
+                    can_write=lambda: not self.cancel.is_set() and not self.closed.is_set())
+                attempts += 1
+                return bool(selected) or attempts >= 3
+            probe_nodes_delays(client, cfg, names, report, self.cancel)
+            if not selected:
+                raise ValueError("没有通过复核的可写候选，已停止尝试")
+            if cfg.manual_hold_minutes:
+                pause(cfg.group, cfg.manual_hold_minutes)
+            return selected
+
+        def done(result):
+            self._event(dict(result, status="switched", current=current))
+            self.notify("已切换并复核 · " + result["selected"])
+        self.task("正在复测候选并确认切换结果…", worker, done)
+
+    def toggle_pause(self):
+        if self.active not in self.profiles or self.busy:
+            return
+        if paused_until(self.active):
+            pause(self.active, 0)
+            self.notify("已取消暂停，按已保存的监控模式运行")
+        else:
+            from PySide6.QtWidgets import QInputDialog
+            value, ok = QInputDialog.getInt(self, "暂停自动切换", "暂停分钟数", 30, 1, 1440)
+            if not ok:
+                return
+            pause(self.active, value)
+            self.notify("后台继续检查，暂停期间不会自动切换")
+        self._mode()
+
+    def toggle_service(self):
+        if self.running:
+            self.task("正在停止服务…", self.manager.stop, lambda _: self.service_done(False), cancellable=False)
+        elif self.save():
+            self.task("正在启动服务…", self.manager.start, lambda _: self.service_done(True), cancellable=False)
+
+    def service_done(self, running):
+        self.running = running
+        self._buttons()
+        self.notify("已请求启动后台服务" if running else "后台服务已停止")
+
+    def disable_autostart(self):
+        self.task("正在检查登录自启…", self.manager.disable_autostart,
+                  lambda _: self.notify("用户级登录自启已关闭"), cancellable=False)
+
+    def closeEvent(self, event):
+        if self.busy:
+            self.cancel_task()
+            self.notify("已请求停止本次操作，收尾后即可关闭窗口")
+            event.ignore()
+            return
+        if not self.discard():
+            event.ignore()
+            return
+        self.closed.set()
+        self.timer.stop()
+        if self.tray:
+            self.tray.hide()
         event.accept()
-        # 探测线程池含非守护线程，解释器退出时会等待全部探测任务完成；
-        # 直接结束进程避免关闭窗口后假死。
-        os._exit(0)
 
 
-def main() -> None:
-    app = QApplication(sys.argv)
+def create_app():
+    app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
-    _apply_palette(app)
+    palette = QPalette()
+    palette.setColor(QPalette.Window, "#F3F6F9")
+    palette.setColor(QPalette.Base, "#FFFFFF")
+    palette.setColor(QPalette.Text, INK)
+    palette.setColor(QPalette.WindowText, INK)
+    palette.setColor(QPalette.Button, "#FFFFFF")
+    palette.setColor(QPalette.ButtonText, INK)
+    palette.setColor(QPalette.Highlight, ACCENT)
+    app.setPalette(palette)
+    if os.name == "nt":
+        app.setFont(QFont("Microsoft YaHei UI", 10))
+    app.setStyleSheet(STYLE)
+    return app
+
+
+def main():
+    app = create_app()
     window = ConfigApp()
     window.show()
-    app.exec()
+    return app.exec()
 
 
 if __name__ == "__main__":
-    main()
+    if "--service" in sys.argv:
+        from monitor_service import main as run_service
+        run_service()
+    else:
+        main()
