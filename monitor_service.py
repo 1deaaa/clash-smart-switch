@@ -4,15 +4,14 @@ import json
 import hashlib
 import logging
 import logging.handlers
-import pathlib
 import signal
 import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, replace
 
-from runtime_state import exclusive, write_json
+from runtime_state import exclusive
 from switch_guard import SelectionConflict, apply_selection, plan_changes
 from mihomo_client import (
     ControllerSettings,
@@ -22,47 +21,13 @@ from mihomo_client import (
 )
 
 
-ROOT = pathlib.Path(__file__).resolve().parent
-CONFIG_PATH = ROOT / "config.json"
-PID_PATH = ROOT / "monitor.pid"
-LOG_PATH = ROOT / "monitor.log"
+from runtime_state import LOG_PATH, PID_PATH
+from settings import CONFIG_PATH, MonitorConfig
+from site_rules import Outcome, host_of, rule_for
+
 CACHE_MAX_AGE_SECONDS = 90.0
 MAX_PROBE_WORKERS = 8
-AI_STUDIO_HOST = "aistudio.google.com"
 _VOLATILE_PROXY_FIELDS = frozenset({"alive", "history", "extra"})
-
-
-@dataclass(slots=True)
-class MonitorConfig:
-    test_urls: list[str] = field(
-        default_factory=lambda: ["https://aistudio.google.com", "https://hub.docker.com/", "https://github.com/"]
-    )
-    interval_seconds: int = 60
-    timeout_ms: int = 5000
-    failure_threshold: int = 1
-    advanced_web_probe: bool = True
-    allowed_redirect_hosts: list[str] = field(
-        default_factory=lambda: ["aistudio.google.com", "accounts.google.com", "github.com"]
-    )
-    blocked_url_keywords: list[str] = field(
-        default_factory=lambda: ["available-regions"]
-    )
-    group: str = ""
-    candidates: list[str] = field(default_factory=list)
-    controller_url: str = ""
-    controller_socket: str = ""
-    controller_pipe: str = ""
-
-    @classmethod
-    def load(cls) -> "MonitorConfig":
-        if not CONFIG_PATH.exists():
-            return cls()
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        allowed = cls.__dataclass_fields__.keys()
-        return cls(**{key: value for key, value in data.items() if key in allowed})
-
-    def save(self) -> None:
-        write_json(CONFIG_PATH, asdict(self))
 
 
 def configure_logging() -> None:
@@ -116,11 +81,8 @@ def switch_to_best_verified_candidate(
                 continue
 
             def verify():
-                error = _ai_studio_page_error(client, config)
-                if error:
-                    if _is_global_probe_error(error):
-                        raise MihomoGlobalProbeError(error)
-                    raise MihomoError(error)
+                checks = check_websites(client, config)
+                require_success(checks)
 
             try:
                 apply_selection(client, config.group, name, initial, verify, can_write)
@@ -136,36 +98,31 @@ def switch_to_best_verified_candidate(
     return None
 
 
-def _ai_studio_test_url(config: MonitorConfig) -> str | None:
+def check_websites(client, config):
     if not config.advanced_web_probe:
-        return None
-    for url in config.test_urls:
-        if (urllib.parse.urlparse(url).hostname or "").lower() == AI_STUDIO_HOST:
-            return url
-    return None
+        return {}
+    results = {}
+    for index, url in enumerate(dict.fromkeys(config.test_urls), 1):
+        host = host_of(url)
+        try:
+            verdict = client.web_probe(url, config.timeout_ms, config.site_rules)
+        except MihomoGlobalProbeError as exc:
+            verdict = Outcome("unknown", str(exc))
+        except MihomoError:
+            verdict = Outcome("unknown", "控制器不可用")
+        results[f"{index} · {host}"] = asdict(verdict)
+    return results
 
 
-def _ai_studio_page_error(client, config: MonitorConfig) -> str | None:
-    url = _ai_studio_test_url(config)
-    if not url:
-        return None
-    try:
-        client.web_probe(
-            url,
-            config.timeout_ms,
-            config.allowed_redirect_hosts,
-            config.blocked_url_keywords,
-        )
-    except MihomoGlobalProbeError as exc:
-        return f"AI Studio 全局复核不可用：{exc}"
-    except Exception as exc:
-        return f"AI Studio 网页复核失败：{exc}"
-    return None
-
-
-def _is_global_probe_error(error: object) -> bool:
-    """识别登录态/浏览器等全局问题，避免把所有节点误判为故障。"""
-    return "AI Studio 全局复核不可用" in str(error)
+def require_success(checks):
+    """权限、服务异常和未知结果优先阻止轮换，不让单个超时掩盖全局问题。"""
+    failed = [(key, item) for key, item in checks.items() if item["kind"] != "ok"]
+    for key, item in failed:
+        if item["kind"] != "transport":
+            raise MihomoGlobalProbeError(f"{key} · {item['message']}")
+    if failed:
+        key, item = failed[0]
+        raise MihomoError(f"{key} · {item['message']}")
 
 
 def resolve_runtime_group(config, groups, proxies=None):
@@ -246,8 +203,7 @@ class Monitor:
                 "test_urls",
                 "timeout_ms",
                 "advanced_web_probe",
-                "allowed_redirect_hosts",
-                "blocked_url_keywords",
+                "site_rules",
             )
         )
         controller_changed = any(
@@ -291,13 +247,18 @@ class Monitor:
         summary = {"current": current, "nodes": results, "switched": False}
         if current:
             result = results[current]
-            if result["status"] == "ok":
-                error = _ai_studio_page_error(self.client, config)
-                if _is_global_probe_error(error):
-                    self.failures = 0
-                    return dict(summary, status="probe_unavailable", error=error)
-                if error:
-                    result.update(status="failed", error=error)
+            checks = check_websites(self.client, config)
+            summary["checks"] = checks
+            try:
+                require_success(checks)
+            except MihomoGlobalProbeError as exc:
+                self.failures = 0
+                return dict(summary, status="probe_unavailable", error=str(exc))
+            except MihomoError as exc:
+                result.update(status="failed", error=str(exc))
+            else:
+                if checks and result["status"] == "failed":
+                    return dict(summary, status="probe_unavailable", error="网页可用，节点测速未通过，请核对分流")
             _log_node_result(current, result)
             if result["status"] == "ok":
                 self.failures = 0
@@ -317,7 +278,7 @@ class Monitor:
 
     def run(self) -> None:
         PID_PATH.write_text(str(__import__("os").getpid()), encoding="ascii")
-        logging.info("监控服务启动：组=%s，网址=%s，间隔=%d 秒", self.config.group, self.config.test_urls, self.config.interval_seconds)
+        logging.info("监控服务启动：组=%s，网址=%s，间隔=%d 秒", self.config.group, [host_of(url) for url in self.config.test_urls], self.config.interval_seconds)
         try:
             while not self.stop_event.is_set():
                 started = time.monotonic()
@@ -333,7 +294,7 @@ class Monitor:
             logging.info("监控服务已停止")
 
 
-def _delay_probe_target(url: str, strict: bool) -> tuple[str, str]:
+def _delay_probe_target(url: str, strict: bool, rules=None) -> tuple[str, str]:
     """生成可由 Mihomo 独立节点探测的目标与期望状态码。"""
     if not strict:
         return url, ""
@@ -341,7 +302,10 @@ def _delay_probe_target(url: str, strict: bool) -> tuple[str, str]:
     if (parsed.hostname or "").lower() == "aistudio.google.com" and parsed.path in {"", "/"}:
         parsed = parsed._replace(path="/welcome")
         return urllib.parse.urlunparse(parsed), "200-299"
-    return url, "200-399"
+    if parsed.hostname == "registry-1.docker.io":
+        return url, "200/401"
+    expected = rule_for(host_of(url), rules or {}).expected
+    return url, "/".join(map(str, expected)) or "200-399"
 
 
 def _seconds_until_next_round(elapsed: float, interval_seconds: int) -> float:
@@ -363,7 +327,7 @@ def probe_nodes_delays(client, config: MonitorConfig, nodes, on_result=None, sto
     tasks = []
     for name in names:
         for original_url in urls:
-            target_url, expected = _delay_probe_target(original_url, config.advanced_web_probe)
+            target_url, expected = _delay_probe_target(original_url, config.advanced_web_probe, config.site_rules)
             tasks.append((name, original_url, target_url, expected))
 
     def probe(task):
@@ -411,24 +375,9 @@ def probe_node_delays(client, config: MonitorConfig, node: str) -> tuple[int, di
 
 def _log_node_result(name: str, result: dict[str, object]) -> None:
     if result["status"] == "ok":
-        logging.info("节点可用：%s，最大延迟 %d ms，明细=%s", name, result["delay"], result["delays"])
+        logging.info("节点可用：%s，最大延迟 %d ms", name, result["delay"])
     else:
         logging.warning("节点不可用：%s（%s）", name, result["error"])
-
-
-def probe_selected_web(client, config: MonitorConfig) -> dict[str, dict[str, object]]:
-    """并发检查当前已选节点对全部目标网址的网页落点。"""
-    def probe(url: str) -> tuple[str, dict[str, object]]:
-        page = client.web_probe(
-            url,
-            config.timeout_ms,
-            config.allowed_redirect_hosts,
-            config.blocked_url_keywords,
-        )
-        return url, page
-
-    with ThreadPoolExecutor(max_workers=max(1, min(8, len(config.test_urls)))) as pool:
-        return dict(pool.map(probe, config.test_urls))
 
 
 def main() -> None:

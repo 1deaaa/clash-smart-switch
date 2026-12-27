@@ -36,7 +36,7 @@ from monitor_service import (
     CONFIG_PATH,
     LOG_PATH,
     MonitorConfig,
-    _ai_studio_page_error,
+    check_websites, require_success,
     cache_node_result,
     probe_nodes_delays,
     resolve_runtime_group,
@@ -47,18 +47,6 @@ from service_manager import APP_NAME, MonitorServiceManager, ServiceManagerError
 
 ROOT = pathlib.Path(__file__).resolve().parent
 GRAY_TEXT = "#9ca3af"
-
-
-def normalize_allowed_hosts(test_urls: list[str], raw_hosts: str) -> list[str]:
-    """规范允许域名，并自动加入测试网址自身的主机名。"""
-    hosts = [item.strip().lower() for item in raw_hosts.split(",") if item.strip()]
-    for test_url in test_urls:
-        test_host = urllib.parse.urlparse(test_url).hostname
-        if test_host:
-            hosts.append(test_host.lower())
-    if any("://" in host or "/" in host for host in hosts):
-        raise ValueError("允许最终域名只能填写主机名，不能包含协议或路径")
-    return list(dict.fromkeys(hosts))
 
 
 def filter_current_node_logs(lines: list[str], current: str, limit: int = 40) -> list[str]:
@@ -213,7 +201,7 @@ class ConfigApp(QMainWindow):
         self.threshold_entry = QLineEdit(str(self.config_data.failure_threshold))
         self.threshold_entry.setFixedWidth(80)
         settings_grid.addWidget(self.threshold_entry, 1, 3)
-        self.advanced_probe_check = QCheckBox("启用严格状态判定（含 AI Studio 地区跳转）")
+        self.advanced_probe_check = QCheckBox("通过本机代理复核实际网页与跳转")
         self.advanced_probe_check.setChecked(self.config_data.advanced_web_probe)
         settings_grid.addWidget(self.advanced_probe_check, 2, 0, 1, 4)
         root_layout.addWidget(settings)
@@ -744,10 +732,10 @@ class ConfigApp(QMainWindow):
                 config.group = runtime_group
                 result = probe_nodes_delays(client, config, [current])[current]
                 if result["status"] == "ok":
-                    page_error = _ai_studio_page_error(client, config)
-                    if page_error:
-                        result["status"] = "failed"
-                        result["error"] = page_error
+                    try:
+                        require_success(check_websites(client, config))
+                    except MihomoError as exc:
+                        result.update(status="failed", error=str(exc))
                 result["final"] = True
                 cache_node_result(self.node_test_cache, current, result, round_id)
 

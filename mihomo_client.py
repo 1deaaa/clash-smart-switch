@@ -2,12 +2,8 @@ from __future__ import annotations
 
 import json
 import ctypes
-import hashlib
-import http.client
-import logging
 import os
 import pathlib
-import re
 import socket
 import stat
 import threading
@@ -20,7 +16,6 @@ from typing import Any
 
 import yaml
 
-from browser_probe import BrowserProbe, BrowserProbeError, BrowserProbeUnavailable, find_storage_state
 
 
 DEFAULT_WINDOWS_PIPE_PATH = r"\\.\pipe\verge-mihomo"
@@ -56,36 +51,6 @@ _NON_NODE_PROXY_TYPES = frozenset(
     }
 )
 _EXCLUDED_TYPES = {kind.casefold() for kind in _NON_NODE_PROXY_TYPES}
-_BROWSER_PROBE_LOCK = threading.RLock()
-_BROWSER_PROBE_CALL_LOCK = threading.Lock()
-_SHARED_BROWSER_PROBE: BrowserProbe | bool | None = None
-_BROWSER_PROBE_UNAVAILABLE_AT = 0.0
-_BROWSER_PROBE_RETRY_SECONDS = 30.0
-
-
-def _read_response_body(response, limit: int) -> str:
-    """读取网页正文；连接提前关闭时保留已经收到的内容。"""
-    remaining = max(0, int(limit))
-    chunks: list[bytes] = []
-    while remaining:
-        try:
-            chunk = response.read(min(64 * 1024, remaining))
-        except http.client.IncompleteRead as exc:
-            chunk = exc.partial or b""
-            if chunk:
-                chunks.append(chunk[:remaining])
-            break
-        except OSError:
-            if not chunks:
-                raise
-            break
-        if not chunk:
-            break
-        chunks.append(chunk[:remaining])
-        remaining -= len(chunk)
-    return b"".join(chunks).decode("utf-8", errors="replace")
-
-
 @dataclass(slots=True)
 class ControllerSettings:
     url: str = ""
@@ -226,8 +191,6 @@ class MihomoClient:
     def __init__(self, settings: ControllerSettings | None = None, timeout: float = 10.0):
         self.settings = discover_settings(settings)
         self.timeout = timeout
-        self._browser_probe: BrowserProbe | bool | None = None
-        self._aistudio_api_keys: tuple[str, ...] = ()
 
     @staticmethod
     def _windows_pipe_error(error_code: int, path: str) -> OSError:
@@ -543,271 +506,16 @@ class MihomoClient:
             return None
         return None
 
-    def web_probe(
-        self,
-        url: str,
-        timeout_ms: int,
-        allowed_hosts: list[str] | None = None,
-        blocked_url_keywords: list[str] | None = None,
-    ) -> dict[str, Any]:
-        """通过 Mihomo 混合端口检查目标网页的公开跳转。"""
-        global _SHARED_BROWSER_PROBE, _BROWSER_PROBE_UNAVAILABLE_AT
-        configs = self.request("GET", "/configs")
-        port = int(configs.get("mixed-port") or 0)
-        if port <= 0:
-            raise MihomoError("运行配置没有可用的 mixed-port，无法执行网页地区探测")
-        proxy_url = f"http://127.0.0.1:{port}"
-        target_host = (urllib.parse.urlparse(url).hostname or "").lower()
-        if target_host == "aistudio.google.com" and self._aistudio_api_keys:
-            api_result = self._aistudio_api_probe(proxy_url, "", timeout_ms)
-            if api_result is not None:
-                return {
-                    "status": 200,
-                    "final_url": url,
-                    "elapsed_ms": 0,
-                    **api_result,
-                }
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
-        )
-        request = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/136 Safari/537.36",
-                "Accept": "text/html,application/xhtml+xml",
-                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.7",
-            },
-        )
-        # 带上自动发现的 Playwright 登录态。没有 Cookie 时，AI Studio 常会
-        # 返回一个公开的 200 页面，无法反映真实浏览器最终跳转的地区限制页。
-        if target_host.endswith(".google.com") or target_host == "google.com":
-            storage_state = find_storage_state()
-            if storage_state is not None:
-                credentials = self._storage_cookie_header(
-                    storage_state,
-                    target_host,
-                    require_sapisid=False,
-                )
-                if credentials is not None:
-                    request.add_header("Cookie", credentials[0])
-        started = time.monotonic()
-        try:
-            with opener.open(request, timeout=max(1.0, timeout_ms / 1000)) as response:
-                status = response.status
-                final_url = response.geturl()
-                body = _read_response_body(response, 512 * 1024)
-        except urllib.error.HTTPError as exc:
-            status = exc.code
-            final_url = exc.geturl()
-            body = _read_response_body(exc, 512 * 1024)
-        except Exception as exc:
-            raise MihomoError(f"目标网页探测失败：{exc}") from exc
-        elapsed_ms = round((time.monotonic() - started) * 1000)
-        parsed = urllib.parse.urlparse(final_url)
-        host = (parsed.hostname or "").lower()
-        lower_final_url = final_url.lower()
-        lower_body = body.lower()
-        region_markers = (
-            "user location is not supported",
-            "available regions for google ai studio and gemini api",
-        )
-        if status < 200 or status >= 400:
-            raise MihomoError(f"目标网页返回 HTTP {status}，最终地址：{final_url}")
-        blocked_keywords = [item.strip().lower() for item in (blocked_url_keywords or ["available-regions"]) if item.strip()]
-        if any(keyword in lower_final_url for keyword in blocked_keywords):
-            raise MihomoError(f"出口地区不受支持，跳转到：{final_url}")
-        if any(marker in lower_body for marker in region_markers):
-            raise MihomoError("目标网页包含地区不受支持提示")
-        if target_host == "aistudio.google.com" and (
-            host == "accounts.google.com"
-            or host.endswith(".accounts.google.com")
-            or parsed.path.lower().startswith(("/signin", "/servicelogin"))
-        ):
-            raise MihomoGlobalProbeError("AI Studio 全局复核不可用：浏览器登录态已失效")
-        allowed = {item.strip().lower() for item in (allowed_hosts or ["aistudio.google.com", "accounts.google.com"]) if item.strip()}
-        if host not in allowed:
-            raise MihomoError(f"目标网页跳转到非预期域名：{final_url}")
-        result = {"status": status, "final_url": final_url, "elapsed_ms": elapsed_ms}
-        if host == "aistudio.google.com" and parsed.path.lower() != "/docs/available-regions":
-            api_result = self._aistudio_api_probe(proxy_url, body, timeout_ms)
-            if api_result is not None:
-                result.update(api_result)
-            else:
-                browser_probe = self._get_browser_probe()
-                if not browser_probe:
-                    raise MihomoGlobalProbeError(
-                        "AI Studio 全局复核不可用：没有可用浏览器或自动登录态"
-                    )
-                try:
-                    # 浏览器只是无法由 RPC 判定时的最后回退；全局串行化，避免多个
-                    # MihomoClient 同时拉起完整浏览器导致内存峰值失控。
-                    with _BROWSER_PROBE_CALL_LOCK:
-                        browser_result = browser_probe.probe(url, proxy_url, timeout_ms)
-                except BrowserProbeUnavailable:
-                    with _BROWSER_PROBE_LOCK:
-                        _SHARED_BROWSER_PROBE = False
-                        _BROWSER_PROBE_UNAVAILABLE_AT = time.monotonic()
-                    self._browser_probe = False
-                    raise MihomoGlobalProbeError(
-                        "AI Studio 全局复核不可用：没有可用浏览器或自动登录态"
-                    )
-                except BrowserProbeError as exc:
-                    if "登录态已失效" in str(exc):
-                        raise MihomoGlobalProbeError(f"AI Studio 全局复核不可用：{exc}") from exc
-                    raise MihomoError(str(exc)) from exc
-                else:
-                    result.update(browser_result)
-        return result
+    def proxy_port(self) -> int:
+        config = self.request("GET", "/configs")
+        port = int(config.get("mixed-port") or config.get("port") or 0)
+        if not 1 <= port <= 65535:
+            raise MihomoGlobalProbeError("缺少本机 mixed-port 或 HTTP 代理端口")
+        return port
 
-    @staticmethod
-    def _storage_cookie_header(
-        storage_state: pathlib.Path,
-        host: str,
-        require_sapisid: bool = True,
-    ) -> tuple[str, str] | None:
-        try:
-            data = json.loads(storage_state.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        now = time.time()
-        cookies: dict[str, tuple[int, str]] = {}
-        for item in data.get("cookies", []):
-            if not isinstance(item, dict):
-                continue
-            domain = str(item.get("domain") or "").lstrip(".").lower()
-            if not domain or (host != domain and not host.endswith(f".{domain}")):
-                continue
-            expires = item.get("expires")
-            try:
-                if expires and float(expires) < now:
-                    continue
-            except (TypeError, ValueError):
-                continue
-            name = str(item.get("name") or "")
-            value = str(item.get("value") or "")
-            if not name:
-                continue
-            specificity = len(domain)
-            previous = cookies.get(name)
-            if previous is None or specificity >= previous[0]:
-                cookies[name] = (specificity, value)
-        values = {name: value for name, (_, value) in cookies.items()}
-        sapisid = values.get("SAPISID") or values.get("__Secure-3PAPISID") or values.get("APISID")
-        cookie_header = "; ".join(f"{name}={value}" for name, value in values.items())
-        if not cookie_header or (require_sapisid and not sapisid):
-            return None
-        return cookie_header, sapisid
-
-    def _aistudio_api_probe(
-        self,
-        proxy_url: str,
-        page_body: str,
-        timeout_ms: int,
-    ) -> dict[str, object] | None:
-        """直接复核 AI Studio 登录后使用的 ListModels RPC，避免启动完整浏览器。"""
-        storage_state = find_storage_state()
-        if storage_state is None:
-            return None
-        credentials = self._storage_cookie_header(storage_state, "alkalimakersuite-pa.clients6.google.com")
-        if credentials is None or not credentials[1]:
-            return None
-        cookie_header, sapisid = credentials
-        api_keys = list(self._aistudio_api_keys)
-        api_keys.extend(re.findall(r"AIza[0-9A-Za-z_-]{20,}", page_body))
-        api_keys = list(dict.fromkeys(api_keys))
-        if not api_keys:
-            return None
-
-        endpoint = (
-            "https://alkalimakersuite-pa.clients6.google.com/"
-            "$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/ListModels"
-        )
-        timestamp = str(int(time.time()))
-        digest = hashlib.sha1(
-            f"{timestamp} {sapisid} https://aistudio.google.com".encode("utf-8")
-        ).hexdigest()
-        authorization = (
-            f"SAPISIDHASH {timestamp}_{digest} "
-            f"SAPISID1PHASH {timestamp}_{digest} "
-            f"SAPISID3PHASH {timestamp}_{digest}"
-        )
-        headers_base = {
-            "Accept": "*/*",
-            "Authorization": authorization,
-            "Content-Type": "application/json+protobuf",
-            "Cookie": cookie_header,
-            "Origin": "https://aistudio.google.com",
-            "Referer": "https://aistudio.google.com/",
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/153 Safari/537.36",
-            "X-Goog-Authuser": "0",
-            "X-User-Agent": "grpc-web-javascript/0.1",
-        }
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
-        )
-        last_error = ""
-        for api_key in api_keys:
-            headers = dict(headers_base)
-            headers["X-Goog-Api-Key"] = api_key
-            request = urllib.request.Request(endpoint, data=b"[]", method="POST", headers=headers)
-            try:
-                with opener.open(request, timeout=max(1.0, timeout_ms / 1000)) as response:
-                    api_status = response.status
-                    api_body = response.read(64 * 1024).decode("utf-8", errors="replace")
-            except urllib.error.HTTPError as exc:
-                api_status = exc.code
-                api_body = exc.read(64 * 1024).decode("utf-8", errors="replace")
-            except Exception as exc:
-                last_error = str(exc)
-                continue
-
-            lowered = api_body.lower()
-            # “Permission denied” 也可能是账号或 API key 的全局问题，不能仅凭
-            # 这一句把所有节点都判死；网页复核会继续确认真实地区跳转。
-            region_error = any(marker in lowered for marker in ("available regions",)) or (
-                any(marker in lowered for marker in ("region", "location", "account"))
-                and any(marker in lowered for marker in ("not supported", "unsupported"))
-            )
-            if region_error:
-                self._aistudio_api_keys = (api_key,)
-                raise MihomoError(
-                    f"AI Studio API 返回 HTTP {api_status}：{api_body[:240] or 'Region not supported.'}"
-                )
-            if 200 <= api_status < 300:
-                self._aistudio_api_keys = (api_key,)
-                return {"api_probe": "ok", "api_status": api_status}
-            last_error = f"HTTP {api_status}: {api_body[:160]}"
-
-        # API key 可能随前端版本变化；清除失效缓存后交给网页或浏览器回退确认。
-        if self._aistudio_api_keys:
-            self._aistudio_api_keys = ()
-        if last_error:
-            logging.debug("AI Studio API key 均未通过：%s", last_error)
-        return None
-
-    def _get_browser_probe(self) -> BrowserProbe | None:
-        global _SHARED_BROWSER_PROBE, _BROWSER_PROBE_UNAVAILABLE_AT
-        now = time.monotonic()
-        if self._browser_probe is False and now - _BROWSER_PROBE_UNAVAILABLE_AT < _BROWSER_PROBE_RETRY_SECONDS:
-            return None
-        with _BROWSER_PROBE_LOCK:
-            if (
-                _SHARED_BROWSER_PROBE is False
-                and now - _BROWSER_PROBE_UNAVAILABLE_AT >= _BROWSER_PROBE_RETRY_SECONDS
-            ):
-                _SHARED_BROWSER_PROBE = None
-                self._browser_probe = None
-            if self._browser_probe is None:
-                if _SHARED_BROWSER_PROBE is None:
-                    try:
-                        _SHARED_BROWSER_PROBE = BrowserProbe(
-                            timeout_seconds=max(8.0, self.timeout + 2.0)
-                        )
-                    except BrowserProbeUnavailable:
-                        _SHARED_BROWSER_PROBE = False
-                        _BROWSER_PROBE_UNAVAILABLE_AT = now
-                self._browser_probe = _SHARED_BROWSER_PROBE
-        return self._browser_probe if isinstance(self._browser_probe, BrowserProbe) else None
+    def web_probe(self, url, timeout_ms, site_rules):
+        from web_check import web_check
+        return web_check(self.proxy_port(), url, timeout_ms, site_rules)
 
     def candidates(self, group: str) -> list[dict[str, str]]:
         return self.selector_group_candidates(group)[1]

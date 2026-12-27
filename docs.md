@@ -122,17 +122,39 @@ curl -X PUT \
 
 组名和节点名必须与 `/proxies` 返回值完全一致，包括空格、符号和大小写。
 
-### 3.6 AI Studio 网页复核
+### 3.6 站点规则与复核
 
-Mihomo 的 `/proxies/{节点}/delay` 接受 `url`、`timeout` 和可选的 `expected` 状态码范围，成功响应只提供延迟值，不返回网页正文或最终 URL。本项目将 AI Studio 根地址规范为 `https://aistudio.google.com/welcome` 并传入 `expected=200-299`；这个状态码检查本身无法识别以 `2xx` 返回的地区提示页，因此不能单独作为 AI Studio 的最终判定。
+`/delay` 仅用于候选初筛。以 [Mihomo v1.19.25](https://github.com/MetaCubeX/mihomo/blob/v1.19.25/adapter/adapter.go#L156-L263) 为例，内核使用 HEAD，不跟随跳转。即使指定 expected，也不能仅凭返回的延迟确认最终 HTTP 状态。
 
-当测试网址包含 AI Studio 且严格判定开启时，程序通过本机 Mihomo 的 `mixed-port` 复核。它会尝试读取 `CLASH_SWITCH_STORAGE_STATE` 指定的 Playwright 登录态，未指定时会在约定的 AIStudioToAPI 目录中查找。若能获得登录态和页面 API key，程序会请求 `MakerSuiteService/ListModels`，检测地区或账号限制。已有可用 key 时会优先尝试该请求。
+开启 `advanced_web_probe` 后，当前路径和切换后的路径都会通过本机混合端口或 HTTP 端口额外发起 GET。页面检查最多跟随 6 次跳转，包括 HTTP Location、Refresh 和 HTML meta refresh。跨站必须显式允许，HTTPS 降级、循环、非预期响应、服务端错误或需要用户操作时停止本轮自动切换。网页检查反映 Mihomo 当前规则转发的请求，无法代表其他进程或未经过此入口的连接。
 
-登录接口无法判断时，程序可能调用 Playwright，或将本机浏览器的 Cookie、Local Storage 等数据复制到临时目录，启动无界面浏览器复核。检测到登录失效或无法使用浏览器时，可能返回全局复核错误。若不希望程序使用浏览器数据，请从测试网址中移除 AI Studio。
+内置 AI Studio、Gemini、ChatGPT、Claude、GitHub、Google、YouTube、Docker Hub 和 Registry 等常用站点规则。AI Studio 会区分登录页、访问资格说明和普通页面。Registry 的 401 只有在 /v2/ 返回预期 Docker Bearer 认证挑战时才代表入口可达。检查通过不代表已登录、能生成内容或能拉取镜像。
 
-请显式选择要管理的策略组。页面域名和登录接口可能走不同组，建议在连接列表确认。
+在组配置中加入 `site_rules` 即可按小写主机名覆盖预设，数组整体替换。以下字段均可选。
 
-切换候选后也会复核一次；若页面校验失败，该节点会标记为失败并继续尝试其它缓存候选。普通网址仍由指定节点的 `/delay` 请求按 `expected=200-399` 判定；关闭严格判定后不传 `expected`，也不执行网页复核。候选节点的状态码探测仍可并行进行；浏览器正文复核只对正在使用的节点和实际切入的候选执行。
+```json
+{
+  "site_rules": {
+    "example.org": {
+      "hosts": ["www.example.org"],
+      "login_hosts": ["login.example.org"],
+      "login_paths": ["/signin"],
+      "blocked_paths": ["/unavailable"],
+      "blocked_titles": ["Access restricted"],
+      "expected": [200],
+      "title_contains": "Example"
+    },
+    "api.example.org": {"json_key": "data"},
+    "aistudio.google.com": {"browser": true}
+  }
+}
+```
+
+路径按完整路径段前缀判断，不检查 URL 查询中的回跳地址。标题匹配忽略大小写，JSON 检查顶层字段。认证、拒绝、限流与服务异常优先于 expected。探测网址不要包含令牌、登录参数等私密信息。只使用可信的测试目标和规则。
+
+**可选脚本页面检查**　在程序使用的环境运行 `python -m pip install playwright` 和 `python -m playwright install chromium`。明确配置 `browser: true` 后，程序在独立浏览器上下文中观察主页面导航、页内路由及 `api_hosts` 指定主机的关键接口错误。可以用 `ready_selector` 指定 Playwright 元素选择器。建议只在确实需要执行脚本的网站开启，会增加耗时和资源消耗。
+
+程序不再搜索或复制个人浏览器数据。AI Studio 如需登录后验证，可主动将环境变量 `CLASH_SWITCH_STORAGE_STATE` 指向专用 Playwright 登录态文件。仅在该主机启用浏览器模式时使用，文件应放在项目以外并限制权限。不要分享该文件。原 Node.js、Camoufox 路径配置已停用。
 
 ### 3.7 查询代理提供者
 
@@ -158,8 +180,8 @@ GET /providers/proxies/{提供者名称}
   "timeout_ms": 5000,
   "failure_threshold": 1,
   "advanced_web_probe": true,
-  "allowed_redirect_hosts": ["aistudio.google.com", "accounts.google.com", "github.com"],
-  "blocked_url_keywords": ["available-regions"],
+  "version": 2,
+  "site_rules": {},
   "group": "🚀节点选择",
   "candidates": ["节点甲", "节点乙"],
   "controller_url": "",
@@ -170,13 +192,12 @@ GET /providers/proxies/{提供者名称}
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `test_urls` | 字符串数组 | AI Studio、Docker Hub、GitHub | 实际连通性测试网址；全部网址通过才算节点可用 |
-| `interval_seconds` | 整数 | `60` | 相邻两轮全量检测的目标起始间隔，最小 5 秒 |
-| `timeout_ms` | 整数 | `5000` | 每个节点对每个网址的单次探测超时毫秒数；同一轮不重试 |
-| `failure_threshold` | 整数 | `1` | 当前节点连续失败多少轮后执行切换；默认首次失败即切换 |
-| `advanced_web_probe` | 布尔值 | `true` | 是否启用 HTTP 状态严格判定与 AI Studio 网页地区复核 |
-| `allowed_redirect_hosts` | 字符串数组 | AI Studio、Google Accounts、GitHub | AI Studio 页面复核允许的最终域名 |
-| `blocked_url_keywords` | 字符串数组 | `available-regions` | AI Studio 页面复核拒绝的最终地址关键词 |
+| `test_urls` | 字符串数组 | GitHub | 每组 1 到 12 个 HTTP 或 HTTPS 网址 |
+| `interval_seconds` | 整数 | 60 | 目标检查间隔，5 到 86400 秒 |
+| `timeout_ms` | 整数 | 5000 | 单项目标超时参数，500 到 30000 毫秒 |
+| `failure_threshold` | 整数 | 2 | 触发自动切换的连续失败轮数，1 到 20 |
+| `advanced_web_probe` | 布尔值 | true | 启用实际网页检查 |
+| `site_rules` | 对象 | {} | 按目标主机配置判定条件 |
 | `group` | 字符串 | 空 | 要切换的 `Selector` 策略组名称 |
 | `candidates` | 字符串数组 | 空 | 只在这些节点中自动选择，空数组表示全组，订阅变化后不会自动扩大指定范围 |
 | `controller_url` | 字符串 | 空 | 外部控制地址，例如 `http://127.0.0.1:9097` |
@@ -197,7 +218,7 @@ GET /providers/proxies/{提供者名称}
 - 测试开始后按钮显示最终判定总体进度。
 - 所有节点和测试网址并发执行；任一节点的全部网址完成后，立即在候选面板中显示绿色 `延迟 ms` 或红色“失败”，节点名称同步使用对应颜色。
 - 只有最后一个节点完成最终判定后才显示总结弹窗。
-- 严格状态判定开启时，整组并行测试先要求所有目标网址满足期望状态码；AI Studio 的登录 RPC 复核只对当前节点和实际切换候选执行，避免为每个并行节点启动浏览器。
+- 整组测试仅做初筛。实际网页检查只在当前路径和切换后执行。
 - 整组测试不会切换策略组。
 - 后台监控服务运行时仍可执行手动测试和切换；手动操作和后台服务各自维护探测缓存，停止服务在后台线程执行以免冻住界面。
 - 策略组消失后请手动选择新组并保存。

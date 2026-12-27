@@ -3,6 +3,7 @@ import time
 import pathlib
 from unittest.mock import Mock, patch
 
+from site_rules import Outcome
 from app import ConfigApp, filter_current_node_logs
 from mihomo_client import (
     ControllerSettings,
@@ -48,11 +49,11 @@ class FakeClient(MihomoClient):
         self.selections.append((group, proxy))
         self.selected = proxy
 
-    def web_probe(self, url, timeout_ms, allowed_hosts, blocked_keywords):
+    def web_probe(self, url, timeout_ms, site_rules):
         self.web_probes.append(self.selected)
         if self.selected in self.unavailable:
-            raise MihomoError("出口地区不受支持")
-        return {"status": 200, "final_url": url}
+            return Outcome("transport", "模拟网络中断")
+        return Outcome("ok", "通过")
 
 
 class FailureFirstClient(FakeClient):
@@ -63,53 +64,15 @@ class FailureFirstClient(FakeClient):
         return {"候选甲": 20, "候选乙": 30}[proxy]
 
 
+    def web_probe(self, url, timeout_ms, site_rules):
+        return Outcome("transport" if self.selected == "当前节点" else "ok", "模拟")
+
+
 class GlobalProbeUnavailableClient(FakeClient):
-    def web_probe(self, url, timeout_ms, allowed_hosts, blocked_keywords):
+    def web_probe(self, url, timeout_ms, site_rules):
         from mihomo_client import MihomoGlobalProbeError
 
         raise MihomoGlobalProbeError("没有可用浏览器或自动登录态")
-
-
-class FakeRPCResponse:
-    def __init__(self, status: int, body: str):
-        self.status = status
-        self._body = body.encode("utf-8")
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_args):
-        return False
-
-    def read(self, *_args):
-        return self._body
-
-    def geturl(self):
-        return "http://127.0.0.1/"
-
-
-class FakeWebResponse(FakeRPCResponse):
-    def __init__(self, status: int, body: str, final_url: str):
-        super().__init__(status, body)
-        self.final_url = final_url
-        self._read_once = True
-
-    def read(self, *_args):
-        if not self._read_once:
-            return b""
-        self._read_once = False
-        return self._body
-
-    def geturl(self):
-        return self.final_url
-
-
-class FakeRPCOpener:
-    def __init__(self, response: FakeRPCResponse):
-        self.response = response
-
-    def open(self, *_args, **_kwargs):
-        return self.response
 
 
 class MonitorRecoveryTests(unittest.TestCase):
@@ -220,6 +183,7 @@ class MonitorRecoveryTests(unittest.TestCase):
     def test_global_browser_probe_failure_does_not_rotate_nodes(self):
         config = MonitorConfig(
             test_urls=["https://aistudio.google.com"],
+            failure_threshold=1,
             group="🤖AI网站",
             candidates=["候选甲", "候选乙"],
         )
@@ -373,7 +337,7 @@ class MonitorRecoveryTests(unittest.TestCase):
         self.assertEqual(switched["selected"], "候选乙")
         self.assertEqual(client.selections, [("🤖AI网站", "候选甲"), ("🤖AI网站", "当前节点"), ("🤖AI网站", "候选乙")])
 
-    def test_manual_verified_switch_skips_region_blocked_candidate(self):
+    def test_manual_verified_switch_skips_transport_failure(self):
         config = MonitorConfig(
             advanced_web_probe=True,
             group="🤖AI网站",
@@ -390,58 +354,6 @@ class MonitorRecoveryTests(unittest.TestCase):
 
         self.assertEqual(switched["selected"], "候选乙")
         self.assertEqual(client.selected, "候选乙")
-
-    def test_ai_studio_rpc_region_403_is_node_failure(self):
-        client = object.__new__(MihomoClient)
-        client._aistudio_api_keys = ()
-        key = "AIza" + "A" * 24
-        with (
-            patch("mihomo_client.find_storage_state", return_value=pathlib.Path("/tmp/auth.json")),
-            patch.object(MihomoClient, "_storage_cookie_header", return_value=("SID=x", "sid")),
-            patch(
-                "mihomo_client.urllib.request.build_opener",
-                return_value=FakeRPCOpener(FakeRPCResponse(403, '[7,"Region not supported."]')),
-            ),
-        ):
-            with self.assertRaises(MihomoError):
-                client._aistudio_api_probe("http://127.0.0.1:7890", key, 1000)
-
-    def test_ai_studio_rpc_key_service_403_is_not_node_failure(self):
-        client = object.__new__(MihomoClient)
-        client._aistudio_api_keys = ()
-        key = "AIza" + "B" * 24
-        with (
-            patch("mihomo_client.find_storage_state", return_value=pathlib.Path("/tmp/auth.json")),
-            patch.object(MihomoClient, "_storage_cookie_header", return_value=("SID=x", "sid")),
-            patch(
-                "mihomo_client.urllib.request.build_opener",
-                return_value=FakeRPCOpener(
-                    FakeRPCResponse(403, '[7,"API_KEY_SERVICE_BLOCKED"]')
-                ),
-            ),
-        ):
-            self.assertIsNone(client._aistudio_api_probe("http://127.0.0.1:7890", key, 1000))
-
-    def test_ai_studio_login_redirect_is_global_failure(self):
-        client = object.__new__(MihomoClient)
-        client._aistudio_api_keys = ()
-        opener = Mock()
-        opener.open.return_value = FakeWebResponse(
-            200,
-            "<html>sign in</html>",
-            "https://accounts.google.com/ServiceLogin?continue=https://aistudio.google.com",
-        )
-        with (
-            patch.object(client, "request", return_value={"mixed-port": 7890}),
-            patch("mihomo_client.urllib.request.build_opener", return_value=opener),
-        ):
-            with self.assertRaises(MihomoGlobalProbeError):
-                client.web_probe(
-                    "https://aistudio.google.com",
-                    1000,
-                    ["aistudio.google.com", "accounts.google.com"],
-                    ["available-regions"],
-                )
 
 
 class GuiAutoRefreshTests(unittest.TestCase):
