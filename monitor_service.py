@@ -8,10 +8,10 @@ import signal
 import threading
 import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait
 from dataclasses import asdict, replace
 
-from runtime_state import exclusive
+from runtime_state import BusyError, LOG_PATH, STOP_PATH, exclusive, pause, paused_until, publish
 from switch_guard import SelectionConflict, apply_selection, plan_changes
 from mihomo_client import (
     ControllerSettings,
@@ -21,7 +21,6 @@ from mihomo_client import (
 )
 
 
-from runtime_state import LOG_PATH, PID_PATH
 from settings import CONFIG_PATH, MonitorConfig
 from site_rules import Outcome, host_of, rule_for
 
@@ -80,8 +79,10 @@ def switch_to_best_verified_candidate(
                 logging.warning("跳过候选：%s", exc)
                 continue
 
+            checks = {}
+
             def verify():
-                checks = check_websites(client, config)
+                checks.update(check_websites(client, config))
                 require_success(checks)
 
             try:
@@ -93,7 +94,7 @@ def switch_to_best_verified_candidate(
                 logging.warning("候选复核失败：%s（%s）", name, exc)
                 continue
             logging.info("已切换：%s -> %s（%d ms）", current, name, delay)
-            return {"selected": name, "delay": delay, "cache_source": "本轮",
+            return {"selected": name, "delay": delay, "checks": checks, "cache_source": "本轮",
                     "cache_age_seconds": time.monotonic() - item["checked_at"]}
     return None
 
@@ -178,120 +179,159 @@ class Monitor:
             socket_path=config.controller_socket,
             pipe_path=config.controller_pipe,
         )
-        self.client = MihomoClient(settings)
+        self.client = MihomoClient(settings, timeout=max(5.0, config.timeout_ms / 1000 + 2.0))
         self.failures = 0
         self.failed_node = ""
         self.round_id = 0
         self.node_cache: dict[str, dict[str, object]] = {}
         self._last_live_signature: tuple[str, tuple[tuple[str, str, str], ...]] | None = None
 
-    def _reload_config(self) -> None:
-        try:
-            latest = MonitorConfig.load()
-        except Exception:
-            logging.exception("重新读取监控配置失败，继续使用上一份有效配置")
-            return
-        if latest == self.config:
-            return
+        self._last_current = ""
+        self._standby = []
+        self._cursor = 0
+        self._cooldown = {}
+        self._last_started = 0.0
 
-        previous = self.config
-        probe_settings_changed = any(
-            getattr(previous, field_name) != getattr(latest, field_name)
-            for field_name in (
-                "group",
-                "candidates",
-                "test_urls",
-                "timeout_ms",
-                "advanced_web_probe",
-                "site_rules",
-            )
-        )
-        controller_changed = any(
-            getattr(previous, field_name) != getattr(latest, field_name)
-            for field_name in ("controller_url", "controller_socket", "controller_pipe")
-        )
-        self.config = latest
-        if probe_settings_changed or controller_changed:
-            self.node_cache.clear()
-            self.failures = 0
-            self.failed_node = ""
-        if controller_changed:
-            settings = ControllerSettings(
-                url=latest.controller_url,
-                socket_path=latest.controller_socket,
-                pipe_path=latest.controller_pipe,
-            )
-            self.client = MihomoClient(settings)
-        logging.info("监控配置已重新加载")
+    def _ranked(self, candidates, current):
+        available = set(candidates) - {current}
+        warm = [n for n in self._standby if n in available]
+        others = [n for n in candidates if n != current and n not in warm]
+        self._cursor %= max(len(others), 1)
+        ordered = warm + others[self._cursor:] + others[:self._cursor]
+        now = time.monotonic()
+        return sorted(ordered, key=lambda n: self._cooldown.get(n, 0) > now)
 
-    def _update_cache(self, name: str, result: dict[str, object], round_id: int) -> None:
-        cache_node_result(self.node_cache, name, result, round_id)
-
-    def check_once(self, allow_switch: bool = True) -> dict[str, object]:
+    def check_once(self, allow_switch=True, *, still_current=lambda: True):
+        config = self.config
         proxies = self.client.proxies()
-        groups = {name: item for name, item in proxies.items() if item.get("type") == "Selector"}
-        group = resolve_runtime_group(self.config, groups)
+        groups = {key: item for key, item in proxies.items() if item.get("type") == "Selector"}
+        group = resolve_runtime_group(config, groups)
         current, live = self.client.selector_group_snapshot(group, proxies=proxies)
-        candidates, _ = _resolve_live_candidates(self.config.candidates, live)
+        candidates, _ = _resolve_live_candidates(config.candidates, live)
         signature = (group, _live_candidate_signature(live, proxies))
         if signature != self._last_live_signature:
             self.node_cache.clear()
+            self._standby.clear()
+            self._cooldown.clear()
             self.failures = 0
             self._last_live_signature = signature
+
+        if self._last_current and current != self._last_current:
+            if allow_switch and config.manual_hold_minutes:
+                pause(group, config.manual_hold_minutes)
+            self.failures = 0
+        self._last_current = current
+        now = time.monotonic()
+        if self._last_started and now - self._last_started > max(120, config.interval_seconds * 3):
+            self.failures = 0
+            self._standby.clear()
+        self._last_started = now
         self.round_id += 1
-        config = replace(self.config, candidates=candidates)
-        results = probe_nodes_delays(self.client, config, ([current] if current else []) + candidates,
-                                     stop_event=self.stop_event)
-        for name, result in results.items():
-            self._update_cache(name, result, self.round_id)
-        summary = {"current": current, "nodes": results, "switched": False}
+        result = {"current": current, "nodes": {}, "switched": False, "eligible": len(candidates)}
+        if current and proxies.get(current, {}).get("type", "").casefold() in {
+            "direct", "reject", "pass", "compatible", "loadbalance",
+        }:
+            return dict(result, status="protected", error="当前为直连、拒绝或动态分流，保持原选择")
+
         if current:
-            result = results[current]
+            result["nodes"] = probe_nodes_delays(self.client, config, [current], stop_event=self.stop_event)
+            if self.stop_event.is_set():
+                return dict(result, status="stopped")
+            measured = result["nodes"][current]
             checks = check_websites(self.client, config)
-            summary["checks"] = checks
+            result["checks"] = checks
             try:
                 require_success(checks)
             except MihomoGlobalProbeError as exc:
                 self.failures = 0
-                return dict(summary, status="probe_unavailable", error=str(exc))
+                return dict(result, status="probe_unavailable", error=str(exc))
             except MihomoError as exc:
-                result.update(status="failed", error=str(exc))
+                measured.update(status="failed", error=str(exc))
             else:
-                if checks and result["status"] == "failed":
-                    return dict(summary, status="probe_unavailable", error="网页可用，节点测速未通过，请核对分流")
-            _log_node_result(current, result)
-            if result["status"] == "ok":
+                if checks and measured["status"] == "failed":
+                    self.failures = 0
+                    return dict(result, status="probe_unavailable", error="网页可达，初筛失败，请核对分流或 HEAD 支持")
+            _log_node_result(current, measured)
+            if measured["status"] == "ok":
                 self.failures = 0
-                return dict(summary, **result)
+                return self._healthy(result, measured, candidates, allow_switch)
+            result["error"] = measured["error"]
+
         self.failures = self.failures + 1 if self.failed_node == current else 1
         self.failed_node = current
-        if not allow_switch or self.failures < config.failure_threshold:
-            return dict(summary, status="failed")
-        switched = switch_to_best_verified_candidate(
-            self.client, config, current, self.node_cache, self.round_id, initial=proxies,
-            can_write=lambda: not self.stop_event.is_set(),
-        )
+        result["failures"] = self.failures
+        if not allow_switch or config.observe_only:
+            return dict(result, status="observing")
+        if paused_until(group):
+            return dict(result, status="paused")
+        if current and self.failures < config.failure_threshold:
+            return dict(result, status="failed")
+        ordered = self._ranked(candidates, current)
+        if not ordered:
+            return dict(result, status="no_candidate", error="已选范围内无其他节点")
+        deadline = time.monotonic() + min(60, max(10, config.interval_seconds))
+        attempts = 0
+        switched = None
+
+        def permitted():
+            return (not self.stop_event.is_set() and still_current() and not paused_until(group)
+                    and time.monotonic() < deadline)
+
+        def assess(name, item):
+            nonlocal attempts, switched
+            cache_node_result(self.node_cache, name, item, self.round_id)
+            if item["status"] != "ok":
+                self._cooldown[name] = time.monotonic() + 300
+                return False
+            if not permitted():
+                return True
+            try:
+                plan_changes(proxies, group, name)
+            except MihomoError:
+                return False
+            attempts += 1
+            switched = switch_to_best_verified_candidate(
+                self.client, replace(config, candidates=[name]), current, self.node_cache, self.round_id,
+                initial=proxies, can_write=permitted,
+            )
+            if not switched:
+                self._cooldown[name] = time.monotonic() + 300
+            return bool(switched) or attempts >= 3
+
+        try:
+            measured = probe_nodes_delays(self.client, config, ordered[:32], assess, self.stop_event, deadline)
+        except MihomoGlobalProbeError as exc:
+            return dict(result, status="probe_unavailable", error=str(exc))
+        result["nodes"].update(measured)
         if switched:
             self.failures = 0
-            return dict(summary, status="switched", switched=True, **switched)
-        return dict(summary, status="no_candidate")
+            self._last_current = switched["selected"]
+            if current:
+                self._cooldown[current] = time.monotonic() + 300
+            result.pop("error", None)
+            result["previous_checks"] = result.pop("checks", {})
+            return dict(result, status="switched", switched=True, **switched)
+        self._cursor += max(1, len(measured))
+        return dict(result, status="no_candidate", error="本轮没有可确认的备用节点，保持原选择")
 
-    def run(self) -> None:
-        PID_PATH.write_text(str(__import__("os").getpid()), encoding="ascii")
-        logging.info("监控服务启动：组=%s，网址=%s，间隔=%d 秒", self.config.group, [host_of(url) for url in self.config.test_urls], self.config.interval_seconds)
-        try:
-            while not self.stop_event.is_set():
-                started = time.monotonic()
-                try:
-                    self._reload_config()
-                    self.check_once()
-                except Exception:
-                    logging.exception("本轮监控发生错误")
-                elapsed = time.monotonic() - started
-                self.stop_event.wait(_seconds_until_next_round(elapsed, self.config.interval_seconds))
-        finally:
-            PID_PATH.unlink(missing_ok=True)
-            logging.info("监控服务已停止")
+    def _healthy(self, result, measured, candidates, allow_switch):
+        size = self.config.standby_count
+        if allow_switch and size and not self.config.observe_only and not paused_until(self.config.group):
+            # 稳态只刷新备用池，每五轮额外抽样，避免大订阅长期全量探测。
+            extra = 5 if self.round_id % 5 == 0 else 0
+            names = self._ranked(candidates, result["current"])[:size + extra]
+            samples = probe_nodes_delays(self.client, self.config, names, stop_event=self.stop_event)
+            result["nodes"].update(samples)
+            healthy = []
+            for name, item in samples.items():
+                if item["status"] == "ok":
+                    healthy.append((item["delay"], name))
+                else:
+                    self._cooldown[name] = time.monotonic() + 300
+            self._standby = [name for _, name in sorted(healthy)[:size]]
+            self._cursor += extra
+            result["standby"] = len(self._standby)
+        return dict(result, **measured)
 
 
 def _delay_probe_target(url: str, strict: bool, rules=None) -> tuple[str, str]:
@@ -308,69 +348,59 @@ def _delay_probe_target(url: str, strict: bool, rules=None) -> tuple[str, str]:
     return url, "/".join(map(str, expected)) or "200-399"
 
 
-def _seconds_until_next_round(elapsed: float, interval_seconds: int) -> float:
-    """按轮次起点保持目标间隔；轮次超时后立即开始下一轮。"""
-    interval = max(5, interval_seconds)
-    return max(0.0, interval - elapsed)
+_POOL = ThreadPoolExecutor(max_workers=MAX_PROBE_WORKERS, thread_name_prefix="delay")
 
 
-def _probe_worker_count(task_count: int) -> int:
-    """限制探测线程数量，避免大量线程栈长期占用虚拟地址空间。"""
-    return max(1, min(MAX_PROBE_WORKERS, task_count))
-
-
-def probe_nodes_delays(client, config: MonitorConfig, nodes, on_result=None, stop_event=None) -> dict[str, dict[str, object]]:
-    """在同一线程池中并行测试全部节点与全部目标网址。"""
-    names = list(dict.fromkeys(str(node) for node in nodes))
-    urls = list(dict.fromkeys(str(url) for url in config.test_urls if str(url).strip()))
-    results = {name: {"status": "ok", "delays": {}} for name in names}
-    tasks = []
-    for name in names:
-        for original_url in urls:
-            target_url, expected = _delay_probe_target(original_url, config.advanced_web_probe, config.site_rules)
-            tasks.append((name, original_url, target_url, expected))
-
-    def probe(task):
-        if stop_event is not None and stop_event.is_set():
-            raise MihomoError("监控已停止，取消探测")
-        name, original_url, target_url, expected = task
-        delay = client.test_delay(name, target_url, config.timeout_ms, expected)
-        return name, original_url, delay
-
+def probe_nodes_delays(client, config: MonitorConfig, nodes, on_result=None, stop_event=None, deadline=None):
+    """进程内共享线程池，仅维持一个并发窗口。回调返回 True 后不再等待慢候选。"""
+    names = list(dict.fromkeys(nodes))
+    urls = list(dict.fromkeys(config.test_urls))
+    targets = {url: _delay_probe_target(url, config.advanced_web_probe, config.site_rules) for url in urls}
+    queue = iter((name, url) for name in names for url in urls)
+    pending, partial, results = {}, {}, {}
     remaining = {name: len(urls) for name in names}
-    if not urls:
-        for name in names:
-            results[name] = {"status": "failed", "error": "没有配置有效测试网址"}
-            if on_result:
-                on_result(name, results[name])
+
+    def stopped():
+        return ((stop_event is not None and stop_event.is_set())
+                or (deadline is not None and time.monotonic() >= deadline))
+
+    try:
+        while not stopped():
+            while len(pending) < MAX_PROBE_WORKERS:
+                task = next(queue, None)
+                if task is None:
+                    break
+                name, url = task
+                target, expected = targets[url]
+                future = _POOL.submit(client.test_delay, name, target, config.timeout_ms, expected)
+                pending[future] = task
+            if not pending:
+                break
+            done, _ = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+            ready = []
+            for future in done:
+                name, url = pending.pop(future)
+                item = partial.setdefault(name, {"status": "ok", "delays": {}})
+                try:
+                    delay = future.result()
+                    if delay <= 0:
+                        raise MihomoError("无有效延迟")
+                    item["delays"][url] = delay
+                except (MihomoError, OSError, KeyError, ValueError) as exc:
+                    item.update(status="failed", error=f"{host_of(url)} 初筛失败（{exc}）")
+                remaining[name] -= 1
+                if not remaining[name]:
+                    if item["status"] == "ok":
+                        item["delay"] = max(item["delays"].values())
+                    ready.append((item.get("delay", float("inf")), name, item))
+            for _, name, item in sorted(ready):
+                results[name] = item
+                if stopped() or (on_result and on_result(name, item) is True):
+                    return results
         return results
-    with ThreadPoolExecutor(max_workers=_probe_worker_count(len(tasks))) as pool:
-        futures = {pool.submit(probe, task): task for task in tasks}
-        for future in as_completed(futures):
-            task = futures[future]
-            name, original_url, _, _ = task
-            try:
-                _, _, delay = future.result()
-                results[name]["delays"][original_url] = delay
-            except Exception as exc:
-                results[name]["status"] = "failed"
-                results[name].setdefault("error", str(exc))
-            remaining[name] -= 1
-            if remaining[name] == 0:
-                item = results[name]
-                if item["status"] == "ok":
-                    item["delay"] = max(item["delays"].values())
-                if on_result:
-                    on_result(name, item)
-    return results
-
-
-def probe_node_delays(client, config: MonitorConfig, node: str) -> tuple[int, dict[str, int]]:
-    """测试一个节点对全部目标网址的 Mihomo 延迟。"""
-    result = probe_nodes_delays(client, config, [node])[node]
-    if result["status"] != "ok":
-        raise MihomoError(str(result["error"]))
-    return int(result["delay"]), dict(result["delays"])
+    finally:
+        for future in pending:
+            future.cancel()
 
 
 def _log_node_result(name: str, result: dict[str, object]) -> None:
@@ -380,12 +410,82 @@ def _log_node_result(name: str, result: dict[str, object]) -> None:
         logging.warning("节点不可用：%s（%s）", name, result["error"])
 
 
+def _revision():
+    stat = CONFIG_PATH.stat()
+    return stat.st_mtime_ns, stat.st_size, stat.st_ino
+
+
+def run_service(stop):
+    """各组按各自节拍运行。修改配置立即使旧任务失去写权限。"""
+    revision, monitors, due, pending, errors = None, {}, {}, {}, {}
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="monitor") as executor:
+        while not stop.is_set():
+            if STOP_PATH.exists():
+                stop.set()
+                break
+            try:
+                current = _revision()
+                if revision != current:
+                    cfg = MonitorConfig.load()
+                    profiles = list(cfg.profiles())
+                    monitors = {p.group: Monitor(p, stop) for p in profiles}
+                    revision = current
+                    due.clear()
+                    errors.clear()
+                    logging.info("已载入 %d 个监控组", len(monitors))
+            except (MihomoError, OSError, ValueError) as exc:
+                logging.error("配置不可用，已暂停监控：%s", exc)
+                stop.wait(3)
+                continue
+            for group, (future, generation) in list(pending.items()):
+                if not future.done():
+                    continue
+                del pending[group]
+                if generation != revision:
+                    continue
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    result = {"status": "error", "error": str(exc)}
+                    logging.error("组 %s 检查失败：%s", group, exc)
+                publish(group, result)
+                interval = monitors[group].config.interval_seconds
+                if result["status"] in {"no_candidate", "error", "probe_unavailable"}:
+                    errors[group] = min(4, errors.get(group, 0) + 1)
+                    interval = max(interval, min(900, interval * 2 ** errors[group]))
+                else:
+                    errors[group] = 0
+                    if result["status"] == "failed":
+                        interval = min(5, interval)
+                due[group] = max(time.monotonic() + 1, monitors[group]._last_started + interval)
+                if result["status"] == "error":
+                    due[group] = time.monotonic() + interval
+
+            def current_config(expected=revision):
+                try:
+                    return not stop.is_set() and not STOP_PATH.exists() and _revision() == expected
+                except OSError:
+                    return False
+
+            for group, monitor in monitors.items():
+                if group not in pending and due.get(group, 0) <= time.monotonic():
+                    pending[group] = (executor.submit(monitor.check_once, still_current=current_config), revision)
+            stop.wait(0.5)
+
+
 def main() -> None:
-    configure_logging()
     stop_event = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop_event.set())
-    Monitor(MonitorConfig.load(), stop_event).run()
+    try:
+        with exclusive("monitor"):
+            STOP_PATH.unlink(missing_ok=True)
+            configure_logging()
+            logging.info("监控服务启动")
+            run_service(stop_event)
+            logging.info("监控服务已停止")
+    except BusyError as exc:
+        raise SystemExit("已有监控服务正在运行") from exc
 
 
 if __name__ == "__main__":

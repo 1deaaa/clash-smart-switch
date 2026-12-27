@@ -8,9 +8,8 @@ import socket
 import stat
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
+import http.client
 from dataclasses import dataclass
 from typing import Any
 
@@ -72,7 +71,8 @@ def _verge_config_candidates() -> list[pathlib.Path]:
 
 def _is_socket(path: pathlib.Path) -> bool:
     try:
-        return stat.S_ISSOCK(path.stat().st_mode)
+        info = path.stat()
+        return stat.S_ISSOCK(info.st_mode) and info.st_uid in {0, os.getuid()}
     except OSError:
         return False
 
@@ -101,16 +101,14 @@ def _runtime_socket_candidates() -> list[pathlib.Path]:
         pathlib.Path("/tmp/verge/verge-mihomo.sock"),
         pathlib.Path("/tmp/clash-verge-rev/verge-mihomo.sock"),
     ]
-    service_users = pathlib.Path("/run/clash-verge-service/users")
-    if service_users.is_dir():
-        candidates.extend(service_users.glob("*/verge-mihomo.sock"))
     return list(dict.fromkeys(candidates))
 
 
 def discover_settings(overrides: ControllerSettings | None = None) -> ControllerSettings:
     settings = overrides or ControllerSettings()
-    secret = settings.secret
+    secret = settings.secret or os.environ.get("CLASH_SWITCH_SECRET", "")
     url = settings.url
+    overrides_url = bool(url)
     socket_path = settings.socket_path
     pipe_path = settings.pipe_path
     for path in _verge_config_candidates():
@@ -120,12 +118,16 @@ def discover_settings(overrides: ControllerSettings | None = None) -> Controller
             data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         except (OSError, yaml.YAMLError):
             continue
-        secret = secret or str(data.get("secret") or "")
-        url = url or str(data.get("external-controller") or "")
+        detected = str(data.get("external-controller") or "")
+        if not (url or socket_path or pipe_path) or (url and url.removeprefix("http://") == detected.removeprefix("http://")):
+            secret = secret or str(data.get("secret") or "")
+        if url or socket_path or pipe_path:
+            break
+        url = detected
         socket_path = socket_path or str(data.get("external-controller-unix") or "")
         pipe_path = pipe_path or str(data.get("external-controller-pipe") or "")
         break
-    if os.name != "nt":
+    if os.name != "nt" and not overrides_url:
         configured_socket = pathlib.Path(socket_path).expanduser() if socket_path else None
         runtime_sockets = [
             candidate
@@ -158,6 +160,13 @@ def discover_settings(overrides: ControllerSettings | None = None) -> Controller
             socket_path = ""
     if url and "://" not in url:
         url = f"http://{url}"
+    if url:
+        parsed = urllib.parse.urlsplit(url)
+        if (parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or parsed.username is not None
+                or parsed.scheme not in {"http", "https"} or parsed.query or parsed.fragment):
+            if settings.url:
+                raise MihomoError("控制地址必须指向本机回环地址")
+            url = ""
     if os.name == "nt" and not pipe_path:
         pipe_path = DEFAULT_WINDOWS_PIPE_PATH
     return ControllerSettings(url=url, secret=secret, socket_path=socket_path, pipe_path=pipe_path)
@@ -189,6 +198,7 @@ def _decode_http(raw: bytes) -> tuple[int, bytes]:
 
 class MihomoClient:
     def __init__(self, settings: ControllerSettings | None = None, timeout: float = 10.0):
+        self._overrides = settings
         self.settings = discover_settings(settings)
         self.timeout = timeout
 
@@ -271,7 +281,24 @@ class MihomoClient:
                 with self._open_windows_pipe(self.settings.pipe_path, self.timeout) as pipe:
                     pipe.write(raw_request)
                     pipe.flush()
-                    return _decode_http(pipe.read())
+                    import msvcrt
+                    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                    handle = ctypes.c_void_p(msvcrt.get_osfhandle(pipe.fileno()))
+                    available = ctypes.c_uint32()
+                    deadline = time.monotonic() + self.timeout
+                    raw = bytearray()
+                    # Windows 的同步 read() 会一直等到对端关管道，按已到达字节读取。
+                    while time.monotonic() < deadline:
+                        if not kernel.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
+                            error = ctypes.get_last_error()
+                            if error in (109, 232, 233) and raw:
+                                return _decode_http(bytes(raw))
+                            raise self._windows_pipe_error(error, self.settings.pipe_path)
+                        if available.value:
+                            raw.extend(pipe.read(min(available.value, 65536)))
+                        else:
+                            time.sleep(0.005)
+                    raise TimeoutError("命名管道读取超时")
             except OSError as exc:
                 raise MihomoTransportError(f"无法连接 Clash Verge Rev 命名管道：{exc}") from exc
         finally:
@@ -315,8 +342,7 @@ class MihomoClient:
         else:
             status, body = self._raw_request(method, path, payload)
         if status < 200 or status >= 300:
-            message = body.decode("utf-8", errors="replace")
-            raise MihomoError(f"控制器返回 HTTP {status}：{message}")
+            raise MihomoError(f"控制器返回 HTTP {status}")
         if not body.strip():
             return None
         return json.loads(body)
@@ -328,16 +354,19 @@ class MihomoClient:
         headers = {"Accept": "application/json"}
         if self.settings.secret:
             headers["Authorization"] = f"Bearer {self.settings.secret}"
-        request = urllib.request.Request(url, data=payload, method=method, headers=headers)
+        parsed = urllib.parse.urlsplit(url)
+        connection = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        conn = connection(parsed.hostname, parsed.port, timeout=self.timeout)
         if payload is not None:
-            request.add_header("Content-Type", "application/json")
+            headers["Content-Type"] = "application/json"
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                return response.status, response.read()
-        except urllib.error.HTTPError as exc:
-            return exc.code, exc.read()
-        except Exception as exc:
-            raise MihomoTransportError(f"控制器请求失败：{exc}") from exc
+            conn.request(method, parsed.path + ("?" + parsed.query if parsed.query else ""), payload, headers)
+            response = conn.getresponse()
+            return response.status, response.read()
+        except (OSError, http.client.HTTPException) as exc:
+            raise MihomoTransportError("本机 HTTP 控制器不可用") from exc
+        finally:
+            conn.close()
 
     def request(self, method: str, path: str, data: dict[str, Any] | None = None) -> Any:
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8") if data is not None else None
@@ -349,7 +378,7 @@ class MihomoClient:
                 last_error = exc
                 if method != "GET" or attempt or not isinstance(exc, MihomoTransportError):
                     break
-                refreshed = discover_settings(self.settings)
+                refreshed = discover_settings(self._overrides)
                 self.settings = refreshed
                 # Clash 重载时可能复用同一个 Socket 路径；即使路径没变也短暂重试一次。
                 time.sleep(0.15)

@@ -41,19 +41,17 @@ python3 -m venv .venv
 .venv/bin/python -m pip install "PyYAML>=6,<7"
 ```
 
-在项目目录新建 `config.json`。将下面的组名、节点名和 Socket 路径替换为本机实际值。这个示例会自动切换节点。
+用命令行选择组并先做只读检查。请替换示例组名。没有 Clash Verge Rev 时，可在 `groups` 和 `init` 后分别加上 `--controller http://127.0.0.1:9090`，通过环境变量 `CLASH_SWITCH_SECRET` 提供控制密钥。
 
-```json
-{
-  "group": "开发工具",
-  "candidates": ["节点甲", "节点乙"],
-  "test_urls": ["https://github.com/"],
-  "controller_socket": "/path/to/mihomo.sock",
-  "failure_threshold": 2
-}
+```bash
+.venv/bin/python oncall.py groups
+.venv/bin/python oncall.py init --group "开发工具" --url https://github.com/
+.venv/bin/python oncall.py check --json
+.venv/bin/python oncall.py doctor docker
+.venv/bin/python oncall.py run
 ```
 
-用 `.venv/bin/python monitor_service.py` 前台运行。确认日志中的策略组和节点符合预期后，再按[后台部署说明](docs.md#7-linux-后台运行)配置 systemd。运行用户需要能访问控制接口，并能在项目目录写入日志和 PID 文件。
+`init` 不覆盖已有配置。新配置默认只观察，确认选择后在 `config.json` 将 `observe_only` 改为 `false` 启用自动切换。后台支持热加载。更多命令与[部署说明](docs.md#7-linux-后台运行)见技术文档。
 
 ## 第一次使用
 
@@ -68,10 +66,10 @@ python3 -m venv .venv
 
 | 场景 | 程序行为 |
 | --- | --- |
-| 日常监控 | 默认每 60 秒开始一轮，最多 8 个线程，单个网址探测超时参数为 5 秒。所有网址通过才算成功，显示其中最大延迟。 |
+| 日常监控 | 默认每 60 秒一轮。自动模式通常复测 2 个备用节点，每 5 轮再抽查 5 个。进程内最多 8 个并发测速任务。所有网址通过才算成功，显示其中最大延迟。 |
 | 节点初筛 | 通过 Mihomo 指定节点检测目标。延迟值仅代表初筛，不保证最终页面可用。 |
 | 网页复核 | 检查当前代理路径的响应、跳转、标题或接口结果。登录、授权、人机验证、限流和访问受限时暂停轮换。 |
-| 当前节点失败 | 新配置默认连续失败 2 轮就尝试切换。仅使用本轮探测成功的候选，切换后从顶层组核实实际节点。旧版已保存的阈值继续生效。 |
+| 当前节点失败 | 新配置默认连续失败 2 轮就尝试切换。仅使用本轮探测成功的候选，切换后从顶层组核实实际节点。旧版已保存的阈值继续生效。升级前请先停止旧版服务。 |
 | 手动「立即切换」 | 并行复测已选候选，在有可用候选时尝试切换。 |
 | 未勾选节点或订阅变化 | 界面需至少选一个节点。旧配置中的空数组仍表示使用全组。订阅变化时只用仍在原组的已选候选，组消失则暂停。 |
 

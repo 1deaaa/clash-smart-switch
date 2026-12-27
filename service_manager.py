@@ -3,7 +3,9 @@ from __future__ import annotations
 import os
 import pathlib
 import shutil
-import signal
+import time
+
+from runtime_state import STOP_PATH, is_running
 import subprocess
 import sys
 
@@ -34,7 +36,6 @@ class MonitorServiceManager:
         self.root = root
         self.interpreter = interpreter or sys.executable
         self.script_path = root / "monitor_service.py"
-        self.pid_path = root / "monitor.pid"
         config_home = pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config"))
         self.unit_path = unit_path or config_home / "systemd/user" / SYSTEMD_USER_UNIT_NAME
         self._systemd_available: bool | None = None
@@ -42,6 +43,7 @@ class MonitorServiceManager:
     def _run_systemctl(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["systemctl", "--user", *args],
+            timeout=20,
             text=True,
             capture_output=True,
             check=False,
@@ -83,36 +85,15 @@ class MonitorServiceManager:
         suffix = f"：{detail}" if detail else ""
         raise ServiceManagerError(f"{action}失败{suffix}")
 
-    def _pid_is_running(self) -> bool:
-        if not self.pid_path.exists():
-            return False
-        try:
-            pid = int(self.pid_path.read_text(encoding="ascii"))
-            os.kill(pid, 0)
-            return True
-        except (ValueError, OSError):
-            self.pid_path.unlink(missing_ok=True)
-            return False
-
-    def _stop_pid_process(self) -> None:
-        if not self._pid_is_running():
-            return
-        pid = int(self.pid_path.read_text(encoding="ascii"))
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, check=False)
-        else:
-            os.kill(pid, signal.SIGTERM)
-        self.pid_path.unlink(missing_ok=True)
-
     def is_systemd_managed(self) -> bool:
         return self._can_use_systemd() and self.unit_path.exists()
 
     def is_running(self) -> bool:
+        return is_running()
+
+    def disable_autostart(self) -> None:
         if self.is_systemd_managed():
-            result = self._run_systemctl("is-active", "--quiet", SYSTEMD_USER_UNIT_NAME)
-            if result.returncode == 0:
-                return True
-        return self._pid_is_running()
+            self._check_result(self._run_systemctl("disable", SYSTEMD_USER_UNIT_NAME), "取消自动启动")
 
     def install_and_enable(self) -> None:
         self.unit_path.parent.mkdir(parents=True, exist_ok=True)
@@ -126,12 +107,16 @@ class MonitorServiceManager:
         )
 
     def start(self) -> subprocess.Popen[str] | None:
+        if is_running():
+            raise ServiceManagerError("监控服务已经在运行")
         if self._can_use_systemd():
             self.install_and_enable()
             return None
+        command = ([self.interpreter, "--service"] if getattr(sys, "frozen", False)
+                   else [self.interpreter, str(self.script_path)])
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         return subprocess.Popen(
-            [self.interpreter, str(self.script_path)],
+            command,
             cwd=self.root,
             creationflags=flags,
         )
@@ -139,4 +124,10 @@ class MonitorServiceManager:
     def stop(self) -> None:
         if self.is_systemd_managed():
             self._check_result(self._run_systemctl("stop", SYSTEMD_USER_UNIT_NAME), "停止用户服务")
-        self._stop_pid_process()
+        if is_running():
+            STOP_PATH.touch()
+            deadline = time.monotonic() + 35
+            while is_running():
+                if time.monotonic() >= deadline:
+                    raise ServiceManagerError("已请求停止，仍有探测正在收尾")
+                time.sleep(0.1)

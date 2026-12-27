@@ -16,7 +16,7 @@
 
 1. Windows 通常在有 HTTP 控制地址时使用该地址，否则使用命名管道，默认路径为 `\\.\pipe\verge-mihomo`。
 2. Linux 使用配置中的 Unix Socket，或自动查找 Clash Verge Service 当前用户 Socket（也兼容 `/tmp/verge/verge-mihomo.sock`）。
-3. Linux 同时有 Socket 和 HTTP 地址时优先使用 Socket，连接失败时可回退到 HTTP。传输错误会触发重新发现和一次重试。
+3. 自动发现时 Linux 同时有 Socket 和 HTTP 地址时优先使用 Socket，连接失败时可回退到 HTTP。传输错误会触发重新发现和一次重试。
 
 > 注意：Mihomo REST API 是官方接口；Clash Verge Rev 的内部 IPC 路径是当前版本实现细节，官方讨论明确表示不会将内部 IPC 作为面向用户的稳定接口文档。若未来版本改变 IPC 路径，可开启仅监听 `127.0.0.1` 的外部控制器，并填写 `controller_url`。
 
@@ -34,7 +34,7 @@ HTTP 请求头：
 Authorization: Bearer your-secret
 ```
 
-项目不会把密钥写入 `config.json`，而是从本机 Clash Verge Rev 的 `config.yaml` 读取。外部控制器不要监听公网地址；确需远程控制时应使用防火墙和 SSH 隧道。
+显式指定控制器时请优先通过环境变量 `CLASH_SWITCH_SECRET` 提供密钥。项目不会把密钥写入 `config.json`，而是从本机 Clash Verge Rev 的 `config.yaml` 读取。控制器只接受本机回环地址。Socket、管道与 HTTP 地址只选一项。网页复核需要本机 Mihomo。
 
 ## 3. 项目使用的 Mihomo API
 
@@ -207,7 +207,7 @@ GET /providers/proxies/{提供者名称}
 ## 5. 自动切换算法
 
 1. 从运行配置读取指定的 Selector，求已选候选和实时成员的交集。组不存在时暂停，避免改动无关策略组。
-2. 仅采用本轮成功记录。达到失败阈值后，优先选择可写的低延迟候选。
+2. 仅采用本轮成功记录。达到失败阈值后从可写的候选中选择。
 3. 获取切换锁，核对选择是否有变化。子组有其他业务组引用时跳过这条路径。
 4. 从下往上执行写入，回读顶层实际节点并复核。失败时按相反次序恢复，遇到外部改选就停止恢复。
 
@@ -245,7 +245,7 @@ GET /providers/proxies/{提供者名称}
 
 完成配置后点击 GUI 的“启动服务”，程序会创建 `$XDG_CONFIG_HOME/systemd/user/clash-verge-node-guard.service`（未设置 `XDG_CONFIG_HOME` 时为 `~/.config/systemd/user/`），并执行等价的用户级启用与启动操作。服务使用启动 GUI 的 Python 解释器和项目绝对路径，因此会继承项目虚拟环境。
 
-该服务会在用户登录后自动启动，能够访问 Clash Verge Rev 同一桌面会话创建的 Unix Socket。GUI 优先查询 `systemctl --user is-active`，未确认运行时再检查 PID 文件。GUI 中的“停止服务”只停止当前服务，自动启动仍保持启用状态。
+该服务会在用户登录后自动启动，能够访问 Clash Verge Rev 同一桌面会话创建的 Unix Socket。GUI 根据本地单实例锁判断运行状态。GUI 中的“停止服务”只停止当前服务，自动启动仍保持启用状态。
 
 用户级服务不能在没有登录该用户时可靠地访问桌面会话的 Mihomo Socket；不建议为这个场景启用 linger。需要在无桌面环境下运行时，使用下面的系统级服务方式，并改为稳定的外部控制器或确保 Socket 权限正确。
 

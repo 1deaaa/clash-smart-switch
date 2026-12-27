@@ -4,12 +4,15 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import sys
 import tempfile
+import time
+import hashlib
 from contextlib import contextmanager
 
-ROOT = pathlib.Path(__file__).resolve().parent
+ROOT = pathlib.Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 CONFIG_PATH = ROOT / "config.json"
-PID_PATH = ROOT / "monitor.pid"
+STOP_PATH = ROOT / ".oncall" / "stop"
 LOG_PATH = ROOT / "monitor.log"
 STATE_DIR = ROOT / ".oncall"
 
@@ -51,3 +54,48 @@ def write_json(path: pathlib.Path, data: object) -> None:
         os.replace(name, path)
     finally:
         pathlib.Path(name).unlink(missing_ok=True)
+
+
+def is_running():
+    try:
+        with exclusive("monitor"):
+            return False
+    except BusyError:
+        return True
+
+
+def _file(group, name):
+    key = hashlib.sha256(group.encode()).hexdigest()[:24]
+    return STATE_DIR / f"{name}-{key}.json"
+
+
+def pause(group, minutes):
+    write_json(_file(group, "pause"), time.time() + minutes * 60 if minutes else 0)
+
+
+def paused_until(group):
+    try:
+        until = float(json.loads(_file(group, "pause").read_text(encoding="utf-8")))
+        return until if until > time.time() else 0
+    except FileNotFoundError:
+        return 0
+
+
+def status(group):
+    try:
+        return json.loads(_file(group, "status").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
+def publish(group, result):
+    """只持久化少量事件和脱敏后的主机结果，避免记录 URL 参数或响应正文。"""
+    current = {k: v for k, v in result.items() if k not in {"nodes", "delays", "history"}}
+    current.update(time=time.time(), group=group, sampled=len(result.get("nodes", {})))
+    try:
+        history = status(group).get("history", [])
+    except ValueError:
+        history = []
+    event = {k: current[k] for k in ("time", "status", "current", "selected", "delay", "error") if k in current}
+    current["history"] = [event, *history[:49]]
+    write_json(_file(group, "status"), current)
