@@ -11,6 +11,12 @@ from site_rules import Outcome, Page, classify, destination, host_of
 _BROWSER = threading.Lock()
 
 
+def storage_state_for(host):
+    if host == "aistudio.google.com":
+        return os.environ.get("CLASH_SWITCH_STORAGE_STATE") or None
+    return None
+
+
 def browser_check(url, proxy, rule, timeout_ms):
     if not _BROWSER.acquire(blocking=False):
         return Outcome("unknown", "浏览器正在检查其他站点")
@@ -23,7 +29,7 @@ def browser_check(url, proxy, rule, timeout_ms):
                 timeout=max(5000, timeout_ms),
             )
             try:
-                state = os.environ.get("CLASH_SWITCH_STORAGE_STATE") if host_of(url) == "aistudio.google.com" else None
+                state = storage_state_for(host_of(url))
                 context = browser.new_context(storage_state=state, service_workers="block", accept_downloads=False)
                 page = context.new_page()
                 errors = []

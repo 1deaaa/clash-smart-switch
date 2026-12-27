@@ -166,9 +166,15 @@ def destination(origin: str, url: str, rule: Rule) -> Outcome | None:
         if not (source.scheme == "http" and target.scheme == "https" and target.port in (None, 443)):
             return Outcome("redirect", "目标端口变化")
     path = unquote(target.path).lower().rstrip("/") or "/"
+    paths = [path]
+    # 只识别路由形式的片段，忽略文档锚点和回跳参数。
+    if target.fragment.startswith(("/", "!/")):
+        route = target.fragment.removeprefix("!").partition("?")[0]
+        paths.append(unquote(route).lower().rstrip("/") or "/")
 
     def matches(prefixes):
-        return any(path == p.lower() or path.startswith(p.lower().rstrip("/") + "/") for p in prefixes)
+        return any(part == p.lower() or part.startswith(p.lower().rstrip("/") + "/")
+                   for part in paths for p in prefixes)
 
     if matches(rule.login_paths):
         return Outcome("login", "需要登录或确认账号")

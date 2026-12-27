@@ -4,9 +4,10 @@ from __future__ import annotations
 import http.client
 import ssl
 import time
+from dataclasses import replace
 from urllib.parse import urlsplit
 
-from browser_probe import browser_check
+from browser_probe import browser_check, storage_state_for
 from site_rules import Outcome, Page, host_of, inspect_chain, rule_for
 
 
@@ -58,6 +59,9 @@ def web_check(port, url, timeout_ms, overrides):
         return Outcome("unknown", "地址或响应格式不受支持")
     except (OSError, http.client.HTTPException):
         return Outcome("transport", "经代理请求超时或连接中断")
-    if rule.browser and result.kind in {"ok", "unknown"}:
-        return browser_check(url, f"http://127.0.0.1:{port}", rule, timeout_ms)
+    if rule.browser and (result.kind in {"ok", "unknown"} or
+                         (result.kind == "login" and storage_state_for(origin))):
+        # 登录态只用于重新打开原站，绝不把登录跳转地址传给浏览器。
+        verified = browser_check(url, f"http://127.0.0.1:{port}", rule, timeout_ms)
+        return replace(verified, hops=result.hops)
     return result

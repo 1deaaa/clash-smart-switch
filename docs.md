@@ -150,11 +150,11 @@ curl -X PUT \
 }
 ```
 
-路径按完整路径段前缀判断，不检查 URL 查询中的回跳地址。标题匹配忽略大小写，JSON 检查顶层字段。认证、拒绝、限流与服务异常优先于 expected。探测网址不要包含令牌、登录参数等私密信息。只使用可信的测试目标和规则。
+路径按完整路径段前缀判断，支持 `#/signin`、`#!/signin` 等片段路由，忽略普通锚点和查询参数中的回跳地址。脚本执行后的地址变化需要浏览器复核。标题匹配忽略大小写，JSON 检查顶层字段。认证、拒绝、限流与服务异常优先于 expected。探测网址不要包含令牌、登录参数等私密信息。只使用可信的测试目标和规则。
 
 **可选脚本页面检查**　在程序使用的环境运行 `python -m pip install playwright` 和 `python -m playwright install chromium`。明确配置 `browser: true` 后，程序在独立浏览器上下文中观察主页面导航、页内路由及 `api_hosts` 指定主机的关键接口错误。可以用 `ready_selector` 指定 Playwright 元素选择器。建议只在确实需要执行脚本的网站开启，会增加耗时和资源消耗。
 
-程序不再搜索或复制个人浏览器数据。AI Studio 如需登录后验证，可主动将环境变量 `CLASH_SWITCH_STORAGE_STATE` 指向专用 Playwright 登录态文件。仅在该主机启用浏览器模式时使用，文件应放在项目以外并限制权限。不要分享该文件。原 Node.js、Camoufox 路径配置已停用。
+程序不再搜索或复制个人浏览器数据。AI Studio 如需登录后验证，可主动将环境变量 `CLASH_SWITCH_STORAGE_STATE` 指向专用 Playwright 登录态文件。该文件只用于启用浏览器模式的 AI Studio。匿名检查如遇登录页，程序会在独立上下文中用该文件重新访问原网址，保留匿名请求的跳转记录。文件应放在项目以外并限制权限。不要分享该文件。原 Node.js、Camoufox 路径配置已停用。
 
 ### 3.7 查询代理提供者
 
@@ -178,7 +178,8 @@ GET /providers/proxies/{提供者名称}
   ],
   "interval_seconds": 60,
   "timeout_ms": 5000,
-  "failure_threshold": 1,
+  "failure_threshold": 2,
+  "observe_only": true,
   "advanced_web_probe": true,
   "version": 2,
   "site_rules": {},

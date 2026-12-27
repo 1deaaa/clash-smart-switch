@@ -1,8 +1,9 @@
+import os
 import unittest
 from unittest.mock import patch
 
 from settings import MonitorConfig
-from site_rules import Page, Rule, classify, destination, inspect_chain, rule_for
+from site_rules import Outcome, Page, Rule, classify, destination, inspect_chain, rule_for
 from web_check import web_check
 
 
@@ -28,6 +29,30 @@ class RuleTests(unittest.TestCase):
     def test_footer_does_not_block(self):
         page = Page(200, body="<a href='/docs/available-regions'>Available regions for Google AI Studio</a>")
         self.assertTrue(self.chain(page).ok)
+
+    def test_hash_routes_ignore_return_parameters(self):
+        for route in ("#/signin?next=/docs/available-regions", "#!/signin"):
+            self.assertEqual(destination(self.url, self.url + route, self.rule).kind, "login")
+        for route in ("#help", "#/home?return=/signin", "#/signing"):
+            self.assertIsNone(destination(self.url, self.url + route, self.rule))
+
+    def test_login_retry_requires_opt_in_and_uses_original_url(self):
+        login = Page(302, {"Location": "https://accounts.google.com/ServiceLogin"})
+        rules = {"aistudio.google.com": {"browser": True}, "example.org": {"browser": True}}
+        with patch("web_check.fetch_page", return_value=login), patch(
+            "web_check.browser_check", return_value=Outcome("ok", "通过")
+        ) as browser, patch.dict(os.environ, {"CLASH_SWITCH_STORAGE_STATE": ""}):
+            self.assertEqual(web_check(7890, self.url, 1200, rules).kind, "login")
+            os.environ["CLASH_SWITCH_STORAGE_STATE"] = "example.json"
+            self.assertEqual(web_check(7890, self.url, 1200, {}).kind, "login")
+            with patch("web_check.fetch_page", return_value=Page(401)):
+                self.assertEqual(web_check(7890, "https://example.org/", 1200, rules).kind, "login")
+            browser.assert_not_called()
+            result = web_check(7890, self.url, 1200, rules)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.hops, ("aistudio.google.com · 302",))
+            browser.assert_called_once()
+            self.assertEqual(browser.call_args.args[0], self.url)
 
     def test_refresh_header_and_html(self):
         for page in [Page(200, {"Refresh": "0; URL=/docs/available-regions/"}),
