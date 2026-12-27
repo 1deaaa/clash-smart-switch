@@ -27,3 +27,8 @@ config.json
 # OS-specific
 .DS_Store
 Thumbs.db
+
+# 本地构建产物
+build/
+dist/
+*.spec
