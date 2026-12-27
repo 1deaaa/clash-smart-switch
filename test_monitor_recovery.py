@@ -23,7 +23,7 @@ from monitor_service import (
 )
 
 
-class FakeClient:
+class FakeClient(MihomoClient):
     def __init__(self):
         self.selected = "当前节点"
         self.selections = []
@@ -34,13 +34,12 @@ class FakeClient:
             {"name": "候选乙", "provider": "新订阅"},
         ]
 
-    def selector_groups(self):
-        return {"🤖AI网站": {"type": "Selector"}}
-
-    def selector_group_snapshot(self, group):
-        if group != "🤖AI网站":
-            raise MihomoError(f"未知策略组：{group}")
-        return self.selected, self.candidates
+    def proxies(self):
+        names = ["当前节点", "候选甲", "候选乙"]
+        return {
+            "🤖AI网站": {"type": "Selector", "now": self.selected, "all": names},
+            **{name: {"type": "VLESS"} for name in names},
+        }
 
     def test_delay(self, proxy, url, timeout_ms, expected=""):
         return {"当前节点": 10, "候选甲": 20, "候选乙": 30}[proxy]
@@ -119,6 +118,7 @@ class MonitorRecoveryTests(unittest.TestCase):
         runtime = pathlib.Path("/run/clash-verge-service/users/1000/verge-mihomo.sock")
         with (
             patch("mihomo_client.os.name", "posix"),
+            patch("mihomo_client.pathlib.Path", type(stale)),
             patch("mihomo_client._verge_config_candidates", return_value=[]),
             patch("mihomo_client._is_socket", side_effect=lambda path: path in {stale, runtime}),
             patch("mihomo_client._runtime_socket_candidates", return_value=[runtime]),
@@ -135,6 +135,7 @@ class MonitorRecoveryTests(unittest.TestCase):
         stale = pathlib.Path("/tmp/stale-verge-mihomo.sock")
         with (
             patch("mihomo_client.os.name", "posix"),
+            patch("mihomo_client.pathlib.Path", type(stale)),
             patch("mihomo_client._verge_config_candidates", return_value=[]),
             patch("mihomo_client._is_socket", side_effect=lambda path: path == stale),
             patch("mihomo_client._runtime_socket_candidates", return_value=[]),
@@ -189,7 +190,7 @@ class MonitorRecoveryTests(unittest.TestCase):
 
         self.assertEqual(filter_current_node_logs(lines, "新节点"), lines)
 
-    def test_failed_probe_keeps_recent_successful_cache(self):
+    def test_failed_probe_invalidates_recent_success(self):
         config = MonitorConfig(group="🤖AI网站", candidates=["候选甲"])
         cache = {}
         cache_node_result(cache, "候选甲", {"status": "ok", "delay": 20, "delays": {"u": 20}}, 1)
@@ -197,8 +198,7 @@ class MonitorRecoveryTests(unittest.TestCase):
 
         available = fresh_cached_candidates(config, "当前节点", cache, round_id=2)
 
-        self.assertEqual([(delay, name) for delay, name, _ in available], [(20, "候选甲")])
-        self.assertEqual(available[0][2]["round_id"], 1)
+        self.assertEqual(available, [])
 
     def test_non_selector_nested_groups_are_not_switchable_candidates(self):
         client = object.__new__(MihomoClient)
@@ -245,20 +245,17 @@ class MonitorRecoveryTests(unittest.TestCase):
         self.assertEqual(app._group_selected_candidates["甲组"], {"重复节点", "仅甲组"})
         self.assertEqual(app._group_selected_candidates["乙组"], {"重复节点"})
 
-    def test_missing_group_uses_unique_ai_selector(self):
-        config = MonitorConfig(group="旧订阅", test_urls=["https://aistudio.google.com"])
-        self.assertEqual(
-            resolve_runtime_group(config, {"🤖AI网站": {"type": "Selector"}}),
-            "🤖AI网站",
-        )
+    def test_missing_group_requires_explicit_selection(self):
+        with self.assertRaises(MihomoError):
+            resolve_runtime_group(MonitorConfig(group="旧订阅"), {"AI": {"type": "Selector"}})
 
-    def test_changed_subscription_uses_all_live_candidates(self):
+    def test_changed_subscription_keeps_only_selected(self):
         configured = ["旧节点", "仍存在的旧节点"]
         live = [
             {"name": "仍存在的旧节点", "provider": "新订阅"},
             {"name": "新节点", "provider": "新订阅"},
         ]
-        self.assertEqual(_resolve_live_candidates(configured, live), (["仍存在的旧节点", "新节点"], True))
+        self.assertEqual(_resolve_live_candidates(configured, live), (["仍存在的旧节点"], False))
 
     def test_empty_configured_candidates_mean_all_live_nodes(self):
         live = [{"name": "甲", "provider": "p"}, {"name": "乙", "provider": "p"}]
@@ -276,6 +273,7 @@ class MonitorRecoveryTests(unittest.TestCase):
         client = FakeClient()
         client.selected = ""
         client.unavailable = set()
+        client.test_delay = lambda name, *args: {"当前节点": 35, "候选甲": 20, "候选乙": 30}[name]
         with patch("monitor_service.MihomoClient", return_value=client):
             monitor = Monitor(config)
 
@@ -301,7 +299,7 @@ class MonitorRecoveryTests(unittest.TestCase):
         self.assertEqual(current, "节点甲")
         self.assertEqual([item["name"] for item in candidates], ["节点甲", "节点乙"])
 
-    def test_missing_group_prefers_largest_recursive_selector(self):
+    def test_missing_group_never_takes_largest_selector(self):
         proxies = {
             "小组": {"type": "Selector", "all": ["节点甲"]},
             "节点甲": {"type": "VLESS"},
@@ -313,7 +311,8 @@ class MonitorRecoveryTests(unittest.TestCase):
         groups = {name: item for name, item in proxies.items() if item.get("type") == "Selector"}
         config = MonitorConfig(group="已删除订阅", test_urls=["https://hub.docker.com/"])
 
-        self.assertEqual(resolve_runtime_group(config, groups, proxies), "大组")
+        with self.assertRaises(MihomoError):
+            resolve_runtime_group(config, groups, proxies)
 
     def test_unreachable_current_node_switches_to_page_verified_candidate(self):
         config = MonitorConfig(
@@ -321,8 +320,8 @@ class MonitorRecoveryTests(unittest.TestCase):
             timeout_ms=1000,
             failure_threshold=1,
             advanced_web_probe=True,
-            group="旧订阅",
-            candidates=["已删除的节点"],
+            group="🤖AI网站",
+            candidates=["候选甲", "候选乙"],
         )
         client = FakeClient()
         with patch("monitor_service.MihomoClient", return_value=client):
@@ -369,10 +368,10 @@ class MonitorRecoveryTests(unittest.TestCase):
             "候选乙": {"status": "ok", "delay": 20, "checked_at": time.monotonic(), "round_id": 1},
         }
 
-        switched = monitor._switch_from_cache("当前节点", 2, config, {})
+        switched = switch_to_best_verified_candidate(client, config, "当前节点", monitor.node_cache, 1, initial=client.proxies())
 
         self.assertEqual(switched["selected"], "候选乙")
-        self.assertEqual(client.selections, [("🤖AI网站", "候选甲"), ("🤖AI网站", "候选乙")])
+        self.assertEqual(client.selections, [("🤖AI网站", "候选甲"), ("🤖AI网站", "当前节点"), ("🤖AI网站", "候选乙")])
 
     def test_manual_verified_switch_skips_region_blocked_candidate(self):
         config = MonitorConfig(
@@ -387,7 +386,7 @@ class MonitorRecoveryTests(unittest.TestCase):
             "候选乙": {"status": "ok", "delay": 20, "checked_at": time.monotonic(), "round_id": 1},
         }
 
-        switched = switch_to_best_verified_candidate(client, config, "当前节点", cache, 1)
+        switched = switch_to_best_verified_candidate(client, config, "当前节点", cache, 1, initial=client.proxies())
 
         self.assertEqual(switched["selected"], "候选乙")
         self.assertEqual(client.selected, "候选乙")

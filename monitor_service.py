@@ -12,6 +12,8 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, replace
 
+from runtime_state import exclusive, write_json
+from switch_guard import SelectionConflict, apply_selection, plan_changes
 from mihomo_client import (
     ControllerSettings,
     MihomoClient,
@@ -27,29 +29,7 @@ LOG_PATH = ROOT / "monitor.log"
 CACHE_MAX_AGE_SECONDS = 90.0
 MAX_PROBE_WORKERS = 8
 AI_STUDIO_HOST = "aistudio.google.com"
-NESTED_PROXY_TYPES = frozenset({"Selector", "URLTest", "Fallback", "LoadBalance"})
-NON_NODE_PROXY_TYPES = frozenset(
-    {
-        "Selector",
-        "URLTest",
-        "Fallback",
-        "LoadBalance",
-        "Direct",
-        "Reject",
-        "Pass",
-        "Compatible",
-    }
-)
 _VOLATILE_PROXY_FIELDS = frozenset({"alive", "history", "extra"})
-
-
-def _select_node(client, group: str, node: str) -> None:
-    """切换到真实叶节点；嵌套 Selector 时由控制器选择正确的下级组。"""
-    selector = getattr(client, "select_node", None)
-    if selector is not None:
-        selector(group, node)
-    else:
-        client.select(group, node)
 
 
 @dataclass(slots=True)
@@ -82,7 +62,7 @@ class MonitorConfig:
         return cls(**{key: value for key, value in data.items() if key in allowed})
 
     def save(self) -> None:
-        CONFIG_PATH.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+        write_json(CONFIG_PATH, asdict(self))
 
 
 def configure_logging() -> None:
@@ -106,179 +86,54 @@ def cache_node_result(
     result: dict[str, object],
     round_id: int,
 ) -> None:
-    """记录最新结果，并保留最近一次成功结果作为故障切换缓存。
-
-    Mihomo 的 delay 接口在并发较高或节点瞬时抖动时可能返回 503/504。
-    这类单次失败不能抹掉上一轮已经验证过的候选，否则当前节点稍后才
-    失败时就会出现不必要的缓存空窗。
-    """
-    previous = node_cache.get(name, {})
-    checked_at = time.monotonic()
-    cached = dict(result)
-    cached["checked_at"] = checked_at
-    cached["round_id"] = round_id
-    if result.get("status") == "ok":
-        cached["last_ok_checked_at"] = checked_at
-        cached["last_ok_round_id"] = round_id
-        cached["last_ok_delay"] = result.get("delay")
-        cached["last_ok_delays"] = dict(result.get("delays") or {})
-    else:
-        for key in (
-            "last_ok_checked_at",
-            "last_ok_round_id",
-            "last_ok_delay",
-            "last_ok_delays",
-        ):
-            if key in previous:
-                cached[key] = previous[key]
-    node_cache[name] = cached
+    """最近一次失败覆盖成功记录，禁止凭失效证据切换。"""
+    node_cache[name] = dict(result, checked_at=time.monotonic(), round_id=round_id)
 
 
-def fresh_cached_candidates(
-    config: MonitorConfig,
-    current: str,
-    node_cache: dict[str, dict[str, object]],
-    round_id: int | None = None,
-) -> list[tuple[int, str, dict[str, object]]]:
-    """返回仍在有效期内的成功候选，并优先返回指定轮次的结果。"""
+def fresh_cached_candidates(config, current, node_cache, round_id=None):
     now = time.monotonic()
-    current_round: list[tuple[int, str, dict[str, object]]] = []
-    previous_round: list[tuple[int, str, dict[str, object]]] = []
-    for name in config.candidates:
-        cached = node_cache.get(name)
-        if name == current or not cached:
-            continue
-        try:
-            if cached.get("status") == "ok":
-                checked_at = float(cached["checked_at"])
-                delay = int(cached["delay"])
-                cached_round_id = cached.get("round_id")
-                cached_delays = cached.get("delays")
-            else:
-                checked_at = float(cached["last_ok_checked_at"])
-                delay = int(cached["last_ok_delay"])
-                cached_round_id = cached.get("last_ok_round_id")
-                cached_delays = cached.get("last_ok_delays")
-        except (KeyError, TypeError, ValueError):
-            continue
-        if now - checked_at > CACHE_MAX_AGE_SECONDS:
-            continue
-        # 将历史成功结果投影成统一的候选视图；调用方仍可看到最新失败
-        # 信息，但不会误把失败结果当成延迟数据。
-        candidate = dict(cached)
-        candidate.update(
-            {
-                "status": "ok",
-                "checked_at": checked_at,
-                "round_id": cached_round_id,
-                "delay": delay,
-                "delays": dict(cached_delays or {}),
-            }
-        )
-        item = (delay, name, candidate)
-        if round_id is not None and cached_round_id == round_id:
-            current_round.append(item)
-        else:
-            previous_round.append(item)
-    if round_id is None:
-        return previous_round
-    return current_round or previous_round
-
-
-def switch_to_best_fresh_candidate(
-    client,
-    config: MonitorConfig,
-    current: str,
-    node_cache: dict[str, dict[str, object]],
-    round_id: int | None = None,
-) -> dict[str, object] | None:
-    """使用最新的成功缓存切换到当前可选范围内延迟最低的节点。"""
-    available = fresh_cached_candidates(config, current, node_cache, round_id)
-    if not available:
-        return None
-    delay, best, cached = min(available)
-    _select_node(client, config.group, best)
-    if round_id is None:
-        source = "最近一次"
-    elif cached.get("round_id") == round_id:
-        source = "本轮"
-    else:
-        source = "上一轮"
-    age = time.monotonic() - float(cached["checked_at"])
-    return {
-        "selected": best,
-        "delay": delay,
-        "cache_source": source,
-        "cache_age_seconds": age,
-    }
+    return sorted(
+        (item["delay"], name, item)
+        for name in config.candidates
+        if name != current
+        and (item := node_cache.get(name))
+        and item["status"] == "ok"
+        and (round_id is None or item["round_id"] == round_id)
+        and now - item["checked_at"] <= CACHE_MAX_AGE_SECONDS
+    )
 
 
 def switch_to_best_verified_candidate(
-    client,
-    config: MonitorConfig,
-    current: str,
-    node_cache: dict[str, dict[str, object]],
-    round_id: int | None = None,
-) -> dict[str, object] | None:
-    """按缓存延迟尝试候选，并在真正切换后复核 AI Studio。"""
-    rejected: dict[str, str] = {}
-    selected_any = False
-    switched: dict[str, object] | None = None
-    try:
-        while True:
-            available = [
-                item
-                for item in fresh_cached_candidates(config, current, node_cache, round_id)
-                if item[1] not in rejected
-            ]
-            if not available:
-                return None
-            delay, best, cached = min(available)
+    client, config, current, node_cache, round_id, *, initial, can_write=lambda: True,
+):
+    """只使用本轮成功候选。手动、自动操作使用同一把锁和回滚逻辑。"""
+    with exclusive("selection"):
+        for delay, name, item in fresh_cached_candidates(config, current, node_cache, round_id):
             try:
-                _select_node(client, config.group, best)
-                selected_any = True
+                plan_changes(initial, config.group, name)
             except MihomoError as exc:
-                rejected[best] = f"切换失败：{exc}"
-                cache_node_result(
-                    node_cache,
-                    best,
-                    {"status": "failed", "error": rejected[best]},
-                    round_id or 0,
-                )
+                logging.warning("跳过候选：%s", exc)
                 continue
 
-            page_error = _ai_studio_page_error(client, config)
-            if page_error:
-                if _is_global_probe_error(page_error):
-                    logging.error("候选复核暂停：%s", page_error)
-                    return None
-                rejected[best] = page_error
-                cache_node_result(
-                    node_cache,
-                    best,
-                    {"status": "failed", "error": page_error},
-                    round_id or 0,
-                )
-                logging.warning("手动切换候选复核失败：%s（%s），继续尝试其它节点", best, page_error)
-                continue
+            def verify():
+                error = _ai_studio_page_error(client, config)
+                if error:
+                    if _is_global_probe_error(error):
+                        raise MihomoGlobalProbeError(error)
+                    raise MihomoError(error)
 
-            source = "最近一次" if round_id is None else (
-                "本轮" if cached.get("round_id") == round_id else "上一轮"
-            )
-            age = time.monotonic() - float(cached["checked_at"])
-            switched = {
-                "selected": best,
-                "delay": delay,
-                "cache_source": source,
-                "cache_age_seconds": age,
-            }
-            return switched
-    finally:
-        if selected_any and switched is None:
             try:
-                _select_node(client, config.group, current)
+                apply_selection(client, config.group, name, initial, verify, can_write)
+            except (SelectionConflict, MihomoGlobalProbeError):
+                raise
             except MihomoError as exc:
-                logging.error("手动候选复核均失败，恢复原节点失败：%s", exc)
+                cache_node_result(node_cache, name, {"status": "failed", "error": str(exc)}, round_id)
+                logging.warning("候选复核失败：%s（%s）", name, exc)
+                continue
+            logging.info("已切换：%s -> %s（%d ms）", current, name, delay)
+            return {"selected": name, "delay": delay, "cache_source": "本轮",
+                    "cache_age_seconds": time.monotonic() - item["checked_at"]}
+    return None
 
 
 def _ai_studio_test_url(config: MonitorConfig) -> str | None:
@@ -313,97 +168,18 @@ def _is_global_probe_error(error: object) -> bool:
     return "AI Studio 全局复核不可用" in str(error)
 
 
-def resolve_runtime_group(
-    config: MonitorConfig,
-    groups: dict[str, dict[str, object]],
-    proxies: dict[str, dict[str, object]] | None = None,
-    prefer_largest: bool = False,
-) -> str:
-    if config.group in groups and not prefer_largest:
+def resolve_runtime_group(config, groups, proxies=None):
+    if config.group and config.group in groups:
         return config.group
-
-    def score(name: str) -> int:
-        lowered = name.casefold()
-        for keyword, value in (("aistudio", 4), ("gemini", 3), ("google", 2), ("ai", 1)):
-            if keyword in lowered:
-                return value
-        return 0
-
-    def real_names(name: str) -> set[str]:
-        """递归统计策略组中的真实节点，避免只按直接成员误判大小。"""
-        source = proxies or groups
-        names: set[str] = set()
-        visited: set[str] = set()
-
-        def visit(group_name: str) -> None:
-            if group_name in visited:
-                return
-            visited.add(group_name)
-            for raw_item in source.get(group_name, {}).get("all", []):
-                item_name = str(raw_item)
-                item = source.get(item_name, {})
-                item_type = str(item.get("type") or "")
-                if item_type in NESTED_PROXY_TYPES:
-                    visit(item_name)
-                elif item_type not in NON_NODE_PROXY_TYPES:
-                    names.add(item_name)
-
-        visit(name)
-        return names
-
-    def real_count(name: str) -> int:
-        return len(real_names(name))
-
-    if not groups:
-        raise MihomoError(f"找不到策略组：{config.group}；当前 Selector 策略组：无")
-    ranked = sorted(
-        ((score(name), real_count(name), name) for name in groups),
-        key=lambda item: (item[0], item[1], item[2]),
-        reverse=True,
-    )
-    if prefer_largest or config.group not in groups:
-        candidates = [item for item in ranked if item[1] > 0] or ranked
-        if candidates:
-            return max(candidates, key=lambda item: (item[1], item[0], item[2]))[2]
-    if _ai_studio_test_url(config):
-        named = [item for item in ranked if item[0] > 0]
-        if named:
-            return named[0][2]
-    return ranked[0][2]
+    raise MihomoError(f"请指定有效的 Selector 策略组，当前配置：{config.group or '未选择'}")
 
 
-def resolve_route_group(
-    client,
-    config: MonitorConfig,
-    groups: dict[str, dict[str, object]],
-    proxies: dict[str, dict[str, object]],
-) -> str | None:
-    """优先使用 AI Studio 登录接口实际命中的策略组。"""
-    if not _ai_studio_test_url(config) or not hasattr(client, "selector_group_for_host"):
-        return None
-    # 页面和登录后的 RPC 可能命中不同规则；RPC 决定模型列表能否真正加载。
-    for host in ("alkalimakersuite-pa.clients6.google.com", "aistudio.google.com"):
-        try:
-            group = client.selector_group_for_host(host, proxies=proxies)
-        except Exception as exc:
-            logging.debug("读取 %s 的路由规则失败：%s", host, exc)
-            continue
-        if group in groups:
-            return group
-    return None
-
-
-def _resolve_live_candidates(
-    configured: list[str],
-    live_candidates: list[dict[str, str]],
-) -> tuple[list[str], bool]:
+def _resolve_live_candidates(configured, live_candidates):
     available = list(dict.fromkeys(item["name"] for item in live_candidates))
-    available_set = set(available)
-    configured_names = list(dict.fromkeys(configured))
-    selected = [name for name in configured_names if name in available_set]
-    if selected and len(selected) == len(configured_names):
-        return selected, False
-    return available, bool(available)
+    if not configured:
+        return available, True
+    allowed = set(configured)
+    return [name for name in available if name in allowed], False
 
 
 def _live_candidate_signature(
@@ -450,8 +226,6 @@ class Monitor:
         self.failed_node = ""
         self.round_id = 0
         self.node_cache: dict[str, dict[str, object]] = {}
-        self._last_runtime_group = ""
-        self._last_candidate_fallback: tuple[str, tuple[str, ...]] | None = None
         self._last_live_signature: tuple[str, tuple[tuple[str, str, str], ...]] | None = None
 
     def _reload_config(self) -> None:
@@ -481,7 +255,7 @@ class Monitor:
             for field_name in ("controller_url", "controller_socket", "controller_pipe")
         )
         self.config = latest
-        if probe_settings_changed:
+        if probe_settings_changed or controller_changed:
             self.node_cache.clear()
             self.failures = 0
             self.failed_node = ""
@@ -497,269 +271,49 @@ class Monitor:
     def _update_cache(self, name: str, result: dict[str, object], round_id: int) -> None:
         cache_node_result(self.node_cache, name, result, round_id)
 
-    def _switch_from_cache(
-        self,
-        current: str,
-        round_id: int | None,
-        config: MonitorConfig,
-        rejected_candidates: dict[str, str],
-        restore_proxy: str = "",
-        deadline: float | None = None,
-    ) -> dict[str, object] | None:
-        selected_any = False
-        switched: dict[str, object] | None = None
-        try:
-            while True:
-                if self.stop_event.is_set():
-                    return None
-                if deadline is not None and time.monotonic() >= deadline:
-                    logging.warning("候选 AI Studio 复核达到本轮时间预算，留待下一轮继续")
-                    return None
-                available = [
-                    item
-                    for item in fresh_cached_candidates(config, current, self.node_cache, round_id)
-                    if item[1] not in rejected_candidates
-                ]
-                if not available:
-                    return None
-
-                delay, best, cached = min(available)
-                try:
-                    _select_node(self.client, config.group, best)
-                    selected_any = True
-                except MihomoError as exc:
-                    error = f"切换候选节点失败：{exc}"
-                    rejected_candidates[best] = error
-                    self._update_cache(best, {"status": "failed", "error": error}, round_id)
-                    logging.warning("候选节点无法切换：%s（%s），继续检查其它候选", best, exc)
-                    continue
-
-                page_error = _ai_studio_page_error(self.client, config)
-                if page_error:
-                    if _is_global_probe_error(page_error):
-                        logging.error("候选 AI Studio 全局复核不可用：%s", page_error)
-                        return None
-                    rejected_candidates[best] = page_error
-                    self._update_cache(best, {"status": "failed", "error": page_error}, round_id)
-                    logging.warning("候选节点 AI Studio 网页复核失败：%s（%s），继续检查其它候选", best, page_error)
-                    continue
-
-                if round_id is None:
-                    source = "最近一次"
-                elif cached.get("round_id") == round_id:
-                    source = "本轮"
-                else:
-                    source = "上一轮"
-                age = time.monotonic() - float(cached["checked_at"])
-                self.failures = 0
-                self.failed_node = ""
-                switched = {
-                    "selected": best,
-                    "delay": delay,
-                    "cache_source": source,
-                    "cache_age_seconds": age,
-                }
-                logging.info(
-                    "已使用%s缓存切换：%s -> %s（%d ms，缓存 %.1f 秒）",
-                    source,
-                    current,
-                    best,
-                    delay,
-                    age,
-                )
-                return switched
-        finally:
-            if selected_any and switched is None and restore_proxy and restore_proxy not in rejected_candidates:
-                try:
-                    _select_node(self.client, config.group, restore_proxy)
-                    logging.info("候选网页复核均失败，已恢复原节点：%s", restore_proxy)
-                except MihomoError as exc:
-                    logging.error("候选网页复核均失败，恢复原节点也失败：%s", exc)
-
     def check_once(self, allow_switch: bool = True) -> dict[str, object]:
-        if hasattr(self.client, "proxies"):
-            proxies = self.client.proxies()
-            groups = {name: item for name, item in proxies.items() if item.get("type") == "Selector"}
-        else:
-            groups = self.client.selector_groups()
-            proxies = groups
-        route_group = resolve_route_group(self.client, self.config, groups, proxies)
-        prefer_largest = False
-        if route_group:
-            runtime_group = route_group
-        else:
-            if self.config.group in groups and self.config.candidates and hasattr(self.client, "proxies"):
-                _, configured_live = self.client.selector_group_candidates(self.config.group, proxies=proxies)
-                live_names = {item["name"] for item in configured_live}
-                prefer_largest = not set(self.config.candidates).issubset(live_names)
-            runtime_group = resolve_runtime_group(self.config, groups, proxies, prefer_largest=prefer_largest)
-        restore_proxy = str(groups[runtime_group].get("now") or "")
-        if hasattr(self.client, "proxies"):
-            current, live_candidates = self.client.selector_group_snapshot(runtime_group, proxies=proxies)
-        else:
-            current, live_candidates = self.client.selector_group_snapshot(runtime_group)
-        if not current:
-            if not live_candidates:
-                raise MihomoError(f"策略组没有可用节点：{runtime_group}")
-            logging.warning(
-                "策略组 %s 没有选中节点，将在全部 %d 个真实节点中探测轮换",
-                runtime_group,
-                len(live_candidates),
-            )
-        live_signature = (
-            runtime_group,
-            _live_candidate_signature(live_candidates, proxies),
-        )
-        if live_signature != self._last_live_signature:
-            if self._last_live_signature is not None:
-                logging.info("检测到策略组或订阅节点列表变化，清除旧探测缓存")
+        proxies = self.client.proxies()
+        groups = {name: item for name, item in proxies.items() if item.get("type") == "Selector"}
+        group = resolve_runtime_group(self.config, groups)
+        current, live = self.client.selector_group_snapshot(group, proxies=proxies)
+        candidates, _ = _resolve_live_candidates(self.config.candidates, live)
+        signature = (group, _live_candidate_signature(live, proxies))
+        if signature != self._last_live_signature:
             self.node_cache.clear()
             self.failures = 0
-            self.failed_node = ""
-            self._last_live_signature = live_signature
-        if runtime_group != self.config.group and runtime_group != self._last_runtime_group:
-            logging.warning(
-                "配置策略组 %s 未命中 AI Studio 实际路由，自动使用策略组 %s",
-                self.config.group,
-                runtime_group,
-            )
-        self._last_runtime_group = runtime_group
-
-        candidates, used_fallback = _resolve_live_candidates(self.config.candidates, live_candidates)
-        if used_fallback and self.config.candidates:
-            signature = (runtime_group, tuple(candidates))
-            if signature != self._last_candidate_fallback:
-                logging.warning(
-                    "保存的候选节点与当前订阅不匹配，改用策略组 %s 的全部 %d 个真实节点",
-                    runtime_group,
-                    len(candidates),
-                )
-            self._last_candidate_fallback = signature
-        else:
-            self._last_candidate_fallback = None
-
-        round_config = replace(self.config, group=runtime_group, candidates=candidates)
-        nodes = list(dict.fromkeys(([current] if current else []) + candidates))
+            self._last_live_signature = signature
         self.round_id += 1
-        round_id = self.round_id
-        state: dict[str, object] = {
-            "current_failed": False,
-            "switched": None,
-            "rejected_candidates": {},
-            "global_probe_error": "",
-        }
-
-        def handle_result(name: str, result: dict[str, object]) -> None:
-            rejected = state["rejected_candidates"]
-            if name in rejected:
-                result["status"] = "failed"
-                result["error"] = rejected[name]
-            elif name == current and result["status"] == "ok":
-                page_error = _ai_studio_page_error(self.client, round_config)
-                if page_error:
-                    result["status"] = "failed"
-                    result["error"] = page_error
-                    if _is_global_probe_error(page_error):
-                        state["global_probe_error"] = page_error
-            self._update_cache(name, result, round_id)
-            _log_node_result(name, result)
-            if name == current:
-                if state["global_probe_error"]:
-                    logging.error("当前节点无法完成 AI Studio 全局复核：%s", page_error)
-                    return
-                if result["status"] == "ok":
-                    self.failures = 0
-                    self.failed_node = ""
-                    return
-                if self.failed_node != current:
-                    self.failures = 0
-                    self.failed_node = current
-                self.failures += 1
-                state["current_failed"] = True
-                logging.warning(
-                    "当前节点探测失败（%d/%d）：%s（%s）",
-                    self.failures,
-                    self.config.failure_threshold,
-                    current,
-                    result["error"],
-                )
-                if (
-                    allow_switch
-                    and state["switched"] is None
-                    and self.failures >= self.config.failure_threshold
-                    and fresh_cached_candidates(round_config, current, self.node_cache, round_id)
-                ):
-                    # 有上一轮或本轮已完成的新鲜候选时立即处理；订阅刚变化、
-                    # 尚无缓存时则留到整轮结果收齐，避免过早得出“无候选”。
-                    state["switched"] = self._switch_from_cache(
-                        current,
-                        round_id,
-                        round_config,
-                        state["rejected_candidates"],
-                        restore_proxy=restore_proxy,
-                        deadline=time.monotonic() + 15.0,
-                    )
-        results = probe_nodes_delays(self.client, round_config, nodes, handle_result, self.stop_event)
+        config = replace(self.config, candidates=candidates)
+        results = probe_nodes_delays(self.client, config, ([current] if current else []) + candidates,
+                                     stop_event=self.stop_event)
+        for name, result in results.items():
+            self._update_cache(name, result, self.round_id)
+        summary = {"current": current, "nodes": results, "switched": False}
         if current:
-            current_result = results[current]
-        else:
-            current_result = {"status": "failed", "error": "策略组没有选中节点"}
-            state["current_failed"] = True
-            self.failures = self.config.failure_threshold
-            self.failed_node = ""
-        if state["global_probe_error"]:
-            return {
-                "status": "probe_unavailable",
-                "current": current,
-                "switched": False,
-                "error": state["global_probe_error"],
-                "nodes": results,
-            }
-        if current_result["status"] == "ok":
-            logging.info("本轮完成：当前节点 %s 可用，保持不变", current)
-            return {
-                "status": "ok",
-                "current": current,
-                "delay": current_result["delay"],
-                "delays": current_result["delays"],
-                "nodes": results,
-            }
-
-        switched = state["switched"]
-        if (
-            allow_switch
-            and state["current_failed"]
-            and switched is None
-            and self.failures >= self.config.failure_threshold
-        ):
-            # 没有可立即使用的新鲜缓存时，等整轮延迟结果收齐再作切换决策。
-            # 这样不会在候选仍未写入本轮缓存时过早放弃。
-            switch_deadline = time.monotonic() + max(
-                15.0,
-                min(90.0, max(5, round_config.interval_seconds) * 0.75),
-            )
-            switched = self._switch_from_cache(
-                current,
-                round_id,
-                round_config,
-                state["rejected_candidates"],
-                restore_proxy=restore_proxy,
-                deadline=switch_deadline,
-            )
-            state["switched"] = switched
+            result = results[current]
+            if result["status"] == "ok":
+                error = _ai_studio_page_error(self.client, config)
+                if _is_global_probe_error(error):
+                    self.failures = 0
+                    return dict(summary, status="probe_unavailable", error=error)
+                if error:
+                    result.update(status="failed", error=error)
+            _log_node_result(current, result)
+            if result["status"] == "ok":
+                self.failures = 0
+                return dict(summary, **result)
+        self.failures = self.failures + 1 if self.failed_node == current else 1
+        self.failed_node = current
+        if not allow_switch or self.failures < config.failure_threshold:
+            return dict(summary, status="failed")
+        switched = switch_to_best_verified_candidate(
+            self.client, config, current, self.node_cache, self.round_id, initial=proxies,
+            can_write=lambda: not self.stop_event.is_set(),
+        )
         if switched:
-            logging.info("本轮完成：当前节点 %s 失败，已切换到 %s", current or "（未选择）", switched["selected"])
-            return {
-                "status": "switched",
-                "current": current,
-                "switched": True,
-                "nodes": results,
-                **switched,
-            }
-        if self.failures < self.config.failure_threshold or not allow_switch:
-            return {"status": "failed", "current": current, "switched": False, "nodes": results}
-        logging.error("缓存和本轮结果中都没有可切换的成功候选，保持 %s", current or "（未选择）")
-        return {"status": "no_candidate", "current": current, "switched": False, "nodes": results}
+            self.failures = 0
+            return dict(summary, status="switched", switched=True, **switched)
+        return dict(summary, status="no_candidate")
 
     def run(self) -> None:
         PID_PATH.write_text(str(__import__("os").getpid()), encoding="ascii")

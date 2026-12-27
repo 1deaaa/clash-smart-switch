@@ -39,7 +39,6 @@ from monitor_service import (
     _ai_studio_page_error,
     cache_node_result,
     probe_nodes_delays,
-    resolve_route_group,
     resolve_runtime_group,
     switch_to_best_verified_candidate,
 )
@@ -88,8 +87,7 @@ def test_group_candidates(client, config: MonitorConfig, candidates, on_result=N
     """并行测试策略组全部候选，测试期间不切换节点。"""
     proxies = client.proxies()
     groups = {name: item for name, item in proxies.items() if item.get("type") == "Selector"}
-    route_group = resolve_route_group(client, config, groups, proxies)
-    runtime_group = route_group or resolve_runtime_group(config, groups, proxies)
+    runtime_group = resolve_runtime_group(config, groups, proxies)
     config.group = runtime_group
     _, live_candidates = client.selector_group_snapshot(runtime_group, proxies=proxies)
     live_names = [item["name"] for item in live_candidates]
@@ -357,9 +355,9 @@ class ConfigApp(QMainWindow):
                     self._post(lambda: success(result))
             except Exception as exc:
                 if failure:
-                    self._post(lambda: failure(exc))
+                    self._post(lambda error=exc: failure(error))
                 else:
-                    self._post(lambda: QMessageBox.critical(self, "操作失败", str(exc)))
+                    self._post(lambda error=exc: QMessageBox.critical(self, "操作失败", str(error)))
         threading.Thread(target=worker, daemon=True).start()
 
     def _set_current_node(self, current: str, text: str | None = None) -> None:
@@ -404,34 +402,9 @@ class ConfigApp(QMainWindow):
                 names = ["没有 Selector 策略组"]
                 selected = names[0]
             else:
-                try:
-                    configured_group = groups.get(self.config_data.group, {})
-                    configured_names = {
-                        str(item)
-                        for item in configured_group.get("all", [])
-                        if str(item) in proxies and proxies[str(item)].get("type") not in {
-                            "Selector",
-                            "URLTest",
-                            "Fallback",
-                            "LoadBalance",
-                            "Direct",
-                            "Reject",
-                            "Pass",
-                            "Compatible",
-                        }
-                    }
-                    prefer_largest = bool(self.config_data.candidates) and not set(
-                        self.config_data.candidates
-                    ).issubset(configured_names)
-                    selected = route_group
-                    if not selected:
-                        selected = resolve_runtime_group(
-                            self.config_data,
-                            groups,
-                            proxies,
-                            prefer_largest=prefer_largest,
-                        )
-                except MihomoError:
+                if self.config_data.group in groups:
+                    selected = self.config_data.group
+                else:
                     names.insert(0, "请选择有效策略组")
                     selected = names[0]
             self.group_menu.blockSignals(True)
@@ -454,8 +427,7 @@ class ConfigApp(QMainWindow):
             client = self._client()
             proxies = client.proxies()
             groups = {name: item for name, item in proxies.items() if item.get("type") == "Selector"}
-            route_group = resolve_route_group(client, self.config_data, groups, proxies)
-            return groups, proxies, route_group
+            return groups, proxies, None
 
         self._background(load_groups, done, failed)
 
@@ -483,7 +455,7 @@ class ConfigApp(QMainWindow):
             if request_id != self._candidates_request_id or group != self.group_menu.currentText():
                 return
             live_names = {item["name"] for item in items}
-            if not self.selected_candidates.intersection(live_names):
+            if not self.selected_candidates and not self.config_data.candidates:
                 # 新分组或订阅整体替换后没有任何可用勾选时，默认全选全部节点。
                 self.selected_candidates.update(live_names)
             self._live_candidate_names = live_names
@@ -602,6 +574,10 @@ class ConfigApp(QMainWindow):
             raise ValueError("测试网址必须以 http:// 或 https:// 开头，多个网址用英文逗号分隔")
         self._capture_visible_selection()
         selected = [item["name"] for item in self._all_candidates if item["name"] in self.selected_candidates]
+        if self.group_menu.currentText() not in self._known_group_names or not self._all_candidates:
+            raise ValueError("请先选择有效策略组并等待节点加载")
+        if not selected:
+            raise ValueError("请至少选择一个候选节点")
         config = copy.deepcopy(self.config_data)
         config.test_urls = list(dict.fromkeys(test_urls))
         config.interval_seconds = interval
@@ -761,8 +737,7 @@ class ConfigApp(QMainWindow):
                 client = self._client()
                 groups = client.selector_groups()
                 proxies = client.proxies()
-                route_group = resolve_route_group(client, config, groups, proxies)
-                runtime_group = route_group or resolve_runtime_group(config, groups, proxies)
+                runtime_group = resolve_runtime_group(config, groups, proxies)
                 current, _ = client.selector_group_snapshot(runtime_group, proxies=proxies)
                 if not current:
                     raise ValueError("当前策略组没有选中节点")
@@ -829,23 +804,11 @@ class ConfigApp(QMainWindow):
                 client = self._client()
                 proxies = client.proxies()
                 groups = {name: item for name, item in proxies.items() if item.get("type") == "Selector"}
-                route_group = resolve_route_group(client, config, groups, proxies)
-                runtime_group = route_group or resolve_runtime_group(config, groups, proxies)
+                runtime_group = resolve_runtime_group(config, groups, proxies)
                 config.group = runtime_group
                 current, _ = client.selector_group_snapshot(runtime_group, proxies=proxies)
                 if not current:
                     raise ValueError("当前策略组没有选中节点")
-                cached = switch_to_best_verified_candidate(
-                    client,
-                    config,
-                    current,
-                    self.node_test_cache,
-                )
-                if cached:
-                    selected_result = cached
-                    self._post(lambda: self._handle_manual_switch(config.group, current, cached))
-                    return
-
                 config.candidates = candidate_names
                 round_id = self._next_manual_round()
 
@@ -860,7 +823,7 @@ class ConfigApp(QMainWindow):
                             config,
                             current,
                             self.node_test_cache,
-                            round_id,
+                            round_id, initial=proxies, can_write=lambda: not self._closing,
                         )
                         if switched:
                             selected_result = switched
@@ -921,7 +884,7 @@ class ConfigApp(QMainWindow):
             try:
                 self.service_manager.stop()
             except ServiceManagerError as exc:
-                self._post(lambda: self._finish_stop(exc))
+                self._post(lambda error=exc: self._finish_stop(error))
             else:
                 self._post(lambda: self._finish_stop(None))
 

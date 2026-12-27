@@ -55,6 +55,7 @@ _NON_NODE_PROXY_TYPES = frozenset(
         "Compatible",
     }
 )
+_EXCLUDED_TYPES = {kind.casefold() for kind in _NON_NODE_PROXY_TYPES}
 _BROWSER_PROBE_LOCK = threading.RLock()
 _BROWSER_PROBE_CALL_LOCK = threading.Lock()
 _SHARED_BROWSER_PROBE: BrowserProbe | bool | None = None
@@ -342,8 +343,8 @@ class MihomoClient:
         if self.settings.socket_path:
             try:
                 status, body = self._raw_request(method, path, payload)
-            except MihomoError:
-                if not self.settings.url:
+            except MihomoTransportError:
+                if method != "GET" or not self.settings.url:
                     raise
                 status, body = self._url_request(method, path, payload)
         elif self.settings.url:
@@ -383,7 +384,7 @@ class MihomoClient:
                 return self._request_once(method, path, payload)
             except MihomoError as exc:
                 last_error = exc
-                if attempt or not isinstance(exc, MihomoTransportError):
+                if method != "GET" or attempt or not isinstance(exc, MihomoTransportError):
                     break
                 refreshed = discover_settings(self.settings)
                 self.settings = refreshed
@@ -476,7 +477,7 @@ class MihomoClient:
                     continue
                 if item_type in _NESTED_PROXY_TYPES:
                     continue
-                if item_type in _NON_NODE_PROXY_TYPES or name in seen_nodes:
+                if not item or "all" in item or item_type.casefold() in _EXCLUDED_TYPES or name in seen_nodes:
                     continue
                 seen_nodes.add(name)
                 candidates.append(
@@ -498,32 +499,14 @@ class MihomoClient:
         path = f"/proxies/{urllib.parse.quote(group, safe='')}"
         self.request("PUT", path, {"name": proxy})
 
-    def select_node(
-        self,
-        group: str,
-        proxy: str,
-        proxies: dict[str, dict[str, Any]] | None = None,
-    ) -> None:
-        """切换真实叶节点，必要时沿嵌套 Selector 找到可写的下级组。"""
-        proxies = proxies if proxies is not None else self.proxies()
-        visited: set[str] = set()
+    def select_node(self, group: str, proxy: str, proxies=None) -> None:
+        """通过完整路径切换并确认最终节点。"""
+        from runtime_state import exclusive
+        from switch_guard import apply_selection
 
-        def select_from(selector: str) -> bool:
-            if selector in visited:
-                return False
-            visited.add(selector)
-            data = proxies.get(selector, {})
-            members = [str(item) for item in data.get("all", [])]
-            if proxy in members:
-                self.select(selector, proxy)
-                return True
-            for member in members:
-                if proxies.get(member, {}).get("type") == "Selector" and select_from(member):
-                    return True
-            return False
-
-        if not select_from(group):
-            raise MihomoError(f"策略组 {group} 中不存在节点：{proxy}")
+        with exclusive("selection"):
+            initial = proxies if proxies is not None else self.proxies()
+            apply_selection(self, group, proxy, initial, lambda: None)
 
     def selector_group_for_host(
         self,
